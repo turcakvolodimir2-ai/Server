@@ -295,6 +295,7 @@ def _list_items(data):
     return []
 
 CLAN_CAP = int(os.environ.get("CLAN_CAP", "64"))
+MAX_PLAYERS = int(os.environ.get("MAX_PLAYERS", "0"))   # 0 = no limit
 
 def _clan_id_of(data, aid):
     """Read the clan_id of a player from the clans/accountinfo response (field may sit at top level or in 'clan')."""
@@ -314,10 +315,22 @@ def discover_clan_members():
         cid = c.get("clan_id") if isinstance(c, dict) else None
         if cid and cid not in clan_ids:
             clan_ids.append(cid)
-    clan_ids = clan_ids[:CLAN_CAP]
+    # rotate through the clan list: each day take the next CLAN_CAP clans
+    with db_lock, db() as c:
+        row = c.execute("SELECT v FROM meta WHERE k='clan_offset'").fetchone()
+    offset = int(row["v"]) if row else 0
+    if clan_ids:
+        offset %= len(clan_ids)
+        clan_ids = (clan_ids[offset:] + clan_ids[:offset])[:CLAN_CAP]
+    with db_lock, db() as c:
+        c.execute("INSERT OR REPLACE INTO meta VALUES('clan_offset',?)", (str((offset + CLAN_CAP) % max(1, len(clans))),))
     added = 0
     sample_keys = None
     for cid in clan_ids:
+        with db_lock, db() as c:
+            n_now = c.execute("SELECT COUNT(*) FROM players").fetchone()[0]
+        if MAX_PLAYERS and n_now >= MAX_PLAYERS:
+            break
         try:
             data = wg("clans/info/", {"clan_id": cid, "extra": "members"}) or {}
         except ApiError:
@@ -330,6 +343,8 @@ def discover_clan_members():
             for aid, nick in members:
                 if not nick:
                     continue
+                if MAX_PLAYERS and c.execute("SELECT COUNT(*) FROM players").fetchone()[0] >= MAX_PLAYERS:
+                    break
                 cur = c.execute("INSERT OR IGNORE INTO players(aid,nick,updated) VALUES(?,?,0)", (aid, nick))
                 added += cur.rowcount
     with db_lock, db() as c:
