@@ -306,52 +306,25 @@ def _clan_id_of(data, aid):
         cid = info["clan"].get("clan_id")
     return cid
 
-def discover_tournament_members():
-    """Tournament teams -> their clans -> all clan members. Adds players to the players table."""
-    tournaments = _list_items(wg("tournaments/", {}) or [])
-    tids = []
-    for t in tournaments:
-        tid = t.get("tournament_id") if isinstance(t, dict) else None
-        if tid is not None:
-            tids.append(tid)
-    tids = tids[:TOURNEY_LIMIT]
-    team_members = []          # one sample player per team is enough to find its clan
-    teams_seen = 0
-    team_keys = None
-    for tid in tids:
-        try:
-            teams_data = wg("tournaments/teams/", {"tournament_id": tid}) or {}
-        except ApiError:
-            continue
-        teams = _list_items(teams_data)[:TEAMS_PER_TOURNEY]
-        teams_seen += len(teams)
-        for team in teams:
-            if team_keys is None and isinstance(team, dict):
-                team_keys = sorted(team.keys())
-            found = []
-            _walk_accounts(team, found)
-            if found:
-                team_members.append(found[0][0])
-    # 1) find the clan of every team
+def discover_clan_members():
+    """Blitz clans API: take clans from clans/list, then add every member of each clan."""
+    clans = _list_items(wg("clans/list/", {}) or [])
     clan_ids = []
-    for aid in team_members:
-        try:
-            data = wg("clans/accountinfo/", {"account_id": aid}) or {}
-        except ApiError:
-            continue
-        cid = _clan_id_of(data, aid)
+    for c in clans:
+        cid = c.get("clan_id") if isinstance(c, dict) else None
         if cid and cid not in clan_ids:
             clan_ids.append(cid)
-        if len(clan_ids) >= CLAN_CAP:
-            break
-    # 2) take every member of those clans
+    clan_ids = clan_ids[:CLAN_CAP]
     added = 0
+    sample_keys = None
     for cid in clan_ids:
         try:
             data = wg("clans/info/", {"clan_id": cid, "extra": "members"}) or {}
         except ApiError:
             continue
         info = data.get(str(cid)) or {}
+        if sample_keys is None:
+            sample_keys = sorted(info.keys())
         members = _clan_members(info)
         with db_lock, db() as c:
             for aid, nick in members:
@@ -361,8 +334,8 @@ def discover_tournament_members():
                 added += cur.rowcount
     with db_lock, db() as c:
         c.execute("INSERT OR REPLACE INTO meta VALUES('tournament_discover',?)",
-                  (json.dumps({"tournaments": len(tids), "teams": teams_seen, "clans": len(clan_ids),
-                               "added": added, "team_keys": team_keys}, ensure_ascii=False),))
+                  (json.dumps({"source": "clans/list", "clans_found": len(clans), "clans_used": len(clan_ids),
+                               "added": added, "clan_info_keys": sample_keys}, ensure_ascii=False),))
         c.execute("INSERT OR REPLACE INTO meta VALUES('last_discover',?)", (str(int(time.time())),))
     return added
 
@@ -375,7 +348,7 @@ def worker():
                 row = c.execute("SELECT v FROM meta WHERE k='last_discover'").fetchone()
             if not row or time.time() - int(row["v"]) > DISCOVER_EVERY:
                 try:
-                    discover_tournament_members()
+                    discover_clan_members()
                 except Exception as ex:  # keep the worker alive; try again tomorrow
                     with db_lock, db() as c:
                         c.execute("INSERT OR REPLACE INTO meta VALUES('tournament_discover',?)", (("error: " + str(ex))[:200],))
