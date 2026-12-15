@@ -211,6 +211,16 @@ def poll_batch():
 CLAN_LIMIT = int(os.environ.get("CLAN_LIMIT", "50"))
 DISCOVER_EVERY = int(os.environ.get("DISCOVER_EVERY", str(24 * 3600)))
 
+def _clan_id_of(data, aid):
+    """clan_id of a player from the clans/accountinfo response (top level or inside 'clan')."""
+    info = (data or {}).get(str(aid)) or {}
+    if not isinstance(info, dict):
+        return None
+    cid = info.get("clan_id")
+    if cid is None and isinstance(info.get("clan"), dict):
+        cid = info["clan"].get("clan_id")
+    return cid
+
 def _clan_members(info):
     """Accept the members field in either a list of dicts or a dict keyed by account_id."""
     out = []
@@ -229,108 +239,69 @@ def _clan_members(info):
                 out.append((int(aid), nick))
     return out
 
-def discover_clan_members():
-    """Once a day: take top clans from the Blitz clans API and add their members to the players table."""
-    clans = wg("clans/list/", {}) or []
-    clan_ids = []
-    for c in clans if isinstance(clans, list) else []:
-        cid = c.get("clan_id") if isinstance(c, dict) else None
-        if cid:
-            clan_ids.append(cid)
-    clan_ids = clan_ids[:CLAN_LIMIT]
-    added = 0
-    sample_keys = None
-    for cid in clan_ids:
-        try:
-            data = wg("clans/info/", {"clan_id": cid}) or {}
-        except ApiError:
-            continue
-        info = data.get(str(cid)) or {}
-        if sample_keys is None:
-            sample_keys = sorted(info.keys())
-        members = _clan_members(info)
-        with db_lock, db() as c:
-            for aid, nick in members:
-                if not nick:
-                    continue
-                cur = c.execute("INSERT OR IGNORE INTO players(aid,nick,updated) VALUES(?,?,0)", (aid, nick))
-                added += cur.rowcount
-    with db_lock, db() as c:
-        c.execute("INSERT OR REPLACE INTO meta VALUES('clan_discover',?)",
-                  (json.dumps({"clans": len(clan_ids), "added": added, "clan_info_keys": sample_keys}, ensure_ascii=False),))
-        c.execute("INSERT OR REPLACE INTO meta VALUES('last_discover',?)", (str(int(time.time())),))
-    return added
-
-
-# ---------- tournament discovery (Blitz tournaments API) ----------
-TOURNEY_LIMIT = int(os.environ.get("TOURNEY_LIMIT", "3"))     # how many tournaments to read
-TEAMS_PER_TOURNEY = int(os.environ.get("TEAMS_PER_TOURNEY", "64"))
-
-def _walk_accounts(obj, out, depth=0):
-    """Find every dict that looks like a player (has account_id) anywhere in the response."""
-    if depth > 8:
-        return
-    if isinstance(obj, dict):
-        if "account_id" in obj:
-            nick = obj.get("account_name") or obj.get("nickname") or ""
-            if nick:
-                out.append((int(obj["account_id"]), nick))
-        for v in obj.values():
-            _walk_accounts(v, out, depth + 1)
-    elif isinstance(obj, list):
-        for v in obj:
-            _walk_accounts(v, out, depth + 1)
-
 def _list_items(data):
-    """Return a list of items whether the response is a list or a dict keyed by id."""
+    """Return a list of items whether the response is a list or a dict (keyed by id, or wrapped)."""
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
         vals = list(data.values())
         if vals and all(isinstance(v, dict) for v in vals):
-            return vals                      # keyed by id: {"123": {...}, ...}
+            return vals
         for v in vals:
-            if isinstance(v, list):          # wrapped: {"teams": [...]}
+            if isinstance(v, list):
                 return v
     return []
 
 CLAN_CAP = int(os.environ.get("CLAN_CAP", "64"))
 MAX_PLAYERS = int(os.environ.get("MAX_PLAYERS", "0"))   # 0 = no limit
+DISCOVER_EVERY = int(os.environ.get("DISCOVER_EVERY", str(24 * 3600)))
 
-def _clan_id_of(data, aid):
-    """Read the clan_id of a player from the clans/accountinfo response (field may sit at top level or in 'clan')."""
-    info = (data or {}).get(str(aid)) or {}
-    if not isinstance(info, dict):
-        return None
-    cid = info.get("clan_id")
-    if cid is None and isinstance(info.get("clan"), dict):
-        cid = info["clan"].get("clan_id")
-    return cid
+ANCHORS_FILE = os.environ.get("ANCHORS_FILE", os.path.join(HERE, "anchors.txt"))
+
+def load_anchor_ids():
+    """Lines like 'nick/account_id' (or just 'account_id'). Returns account ids of anchor players."""
+    if not os.path.exists(ANCHORS_FILE):
+        return []
+    ids = []
+    with open(ANCHORS_FILE, encoding="utf-8") as f:
+        for line in f:
+            tail = line.strip().split("/")[-1].strip()
+            if tail.isdigit():
+                ids.append(int(tail))
+    return ids
 
 def discover_clan_members():
-    """Blitz clans API: take clans from clans/list, then add every member of each clan."""
+    """Blitz clans API: clans of anchor players are always included; the rest rotate through clans/list."""
     clans = _list_items(wg("clans/list/", {}) or [])
-    clan_ids = []
+    anchor_clans = []
+    for aid in load_anchor_ids():
+        try:
+            data = wg("clans/accountinfo/", {"account_id": aid}) or {}
+        except ApiError:
+            continue
+        cid = _clan_id_of(data, aid)
+        if cid and cid not in anchor_clans:
+            anchor_clans.append(cid)
+    rest = []
     for c in clans:
         cid = c.get("clan_id") if isinstance(c, dict) else None
-        if cid and cid not in clan_ids:
-            clan_ids.append(cid)
-    # rotate through the clan list: each day take the next CLAN_CAP clans
+        if cid and cid not in rest and cid not in anchor_clans:
+            rest.append(cid)
+    # rotate the other clans: each day take the next slice
     with db_lock, db() as c:
         row = c.execute("SELECT v FROM meta WHERE k='clan_offset'").fetchone()
     offset = int(row["v"]) if row else 0
-    if clan_ids:
-        offset %= len(clan_ids)
-        clan_ids = (clan_ids[offset:] + clan_ids[:offset])[:CLAN_CAP]
+    room = max(0, CLAN_CAP - len(anchor_clans))
+    if rest:
+        offset %= len(rest)
+        rest = (rest[offset:] + rest[:offset])[:room]
     with db_lock, db() as c:
-        c.execute("INSERT OR REPLACE INTO meta VALUES('clan_offset',?)", (str((offset + CLAN_CAP) % max(1, len(clans))),))
+        c.execute("INSERT OR REPLACE INTO meta VALUES('clan_offset',?)",
+                  (str((offset + room) % max(1, len(rest) or 1)),))
+    clan_ids = anchor_clans + rest
     added = 0
     sample_keys = None
     for cid in clan_ids:
-        with db_lock, db() as c:
-            n_now = c.execute("SELECT COUNT(*) FROM players").fetchone()[0]
-        if MAX_PLAYERS and n_now >= MAX_PLAYERS:
-            break
         try:
             data = wg("clans/info/", {"clan_id": cid, "extra": "members"}) or {}
         except ApiError:
@@ -349,8 +320,9 @@ def discover_clan_members():
                 added += cur.rowcount
     with db_lock, db() as c:
         c.execute("INSERT OR REPLACE INTO meta VALUES('tournament_discover',?)",
-                  (json.dumps({"source": "clans/list", "clans_found": len(clans), "clans_used": len(clan_ids),
-                               "added": added, "clan_info_keys": sample_keys}, ensure_ascii=False),))
+                  (json.dumps({"source": "clans/list", "anchor_clans": anchor_clans, "clans_found": len(clans),
+                               "clans_used": len(clan_ids), "added": added, "clan_info_keys": sample_keys},
+                              ensure_ascii=False),))
         c.execute("INSERT OR REPLACE INTO meta VALUES('last_discover',?)", (str(int(time.time())),))
     return added
 
