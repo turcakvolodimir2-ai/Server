@@ -53,6 +53,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS results (period TEXT, aid INTEGER, battles REAL, wn8 REAL,
             avg_dmg REAL, updated INTEGER, PRIMARY KEY(period, aid));
         CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS clan_scan (clan_id INTEGER PRIMARY KEY, checked INTEGER, match INTEGER, name TEXT, tag TEXT);
         """)
 
 # ---------- period: Monday 13:00 Europe/Berlin ----------
@@ -256,6 +257,11 @@ CLAN_CAP = int(os.environ.get("CLAN_CAP", "64"))
 MAX_PLAYERS = int(os.environ.get("MAX_PLAYERS", "0"))   # 0 = no limit
 DISCOVER_EVERY = int(os.environ.get("DISCOVER_EVERY", str(24 * 3600)))
 
+SCAN_PAGES = int(os.environ.get("SCAN_PAGES", "5"))          # pages of clans/list (100 clans each) to check
+SCAN_RECHECK_DAYS = int(os.environ.get("SCAN_RECHECK_DAYS", "7"))
+CLAN_KEYWORDS = [k.strip().lower() for k in os.environ.get(
+    "CLAN_KEYWORDS", "cup,champions,tournament,турнир,autumn games,winter games,summer games,league,лига,топ,pro").split(",") if k.strip()]
+
 ANCHORS_FILE = os.environ.get("ANCHORS_FILE", os.path.join(HERE, "anchors.txt"))
 
 def load_anchor_ids():
@@ -270,10 +276,53 @@ def load_anchor_ids():
                 ids.append(int(tail))
     return ids
 
+def clan_matches(info):
+    """True if the clan looks like a strong/tournament clan: enough members and a keyword in its text."""
+    text = " ".join(str(info.get(k) or "") for k in ("description", "name", "tag", "motto")).lower()
+    return any(k in text for k in CLAN_KEYWORDS)
+
+def scan_keyword_clans():
+    """Check clans from clans/list pages; keep the ones matching the keywords. Results are cached per clan."""
+    now = int(time.time())
+    recheck = SCAN_RECHECK_DAYS * 86400
+    for page in range(1, SCAN_PAGES + 1):
+        try:
+            page_data = wg("clans/list/", {"limit": 100, "page_no": page}) or []
+        except ApiError:
+            break
+        items = _list_items(page_data)
+        if not items:
+            break
+        for c in items:
+            cid = c.get("clan_id") if isinstance(c, dict) else None
+            if not cid:
+                continue
+            with db_lock, db() as db_c:
+                row = db_c.execute("SELECT checked FROM clan_scan WHERE clan_id=?", (cid,)).fetchone()
+            if row and now - row["checked"] < recheck:
+                continue
+            try:
+                data = wg("clans/info/", {"clan_id": cid}) or {}
+            except ApiError:
+                continue
+            info = data.get(str(cid)) or {}
+            with db_lock, db() as db_c:
+                db_c.execute("INSERT OR REPLACE INTO clan_scan VALUES(?,?,?,?,?)",
+                             (cid, now, 1 if clan_matches(info) else 0, info.get("name"), info.get("tag")))
+    with db_lock, db() as db_c:
+        return [r["clan_id"] for r in db_c.execute("SELECT clan_id FROM clan_scan WHERE match=1")]
+
 def discover_clan_members():
     """Blitz clans API: clans of anchor players are always included; the rest rotate through clans/list."""
     clans = _list_items(wg("clans/list/", {}) or [])
     anchor_clans = []
+    try:
+        keyword_clans = scan_keyword_clans()
+    except Exception:
+        keyword_clans = []
+    for kc in keyword_clans:
+        if kc not in anchor_clans:
+            anchor_clans.append(kc)
     for aid in load_anchor_ids():
         try:
             data = wg("clans/accountinfo/", {"account_id": aid}) or {}
@@ -320,7 +369,7 @@ def discover_clan_members():
                 added += cur.rowcount
     with db_lock, db() as c:
         c.execute("INSERT OR REPLACE INTO meta VALUES('tournament_discover',?)",
-                  (json.dumps({"source": "clans/list", "anchor_clans": anchor_clans, "clans_found": len(clans),
+                  (json.dumps({"source": "clans/list", "anchor_clans": anchor_clans, "keyword_clans": len(keyword_clans), "clans_found": len(clans),
                                "clans_used": len(clan_ids), "added": added, "clan_info_keys": sample_keys},
                               ensure_ascii=False),))
         c.execute("INSERT OR REPLACE INTO meta VALUES('last_discover',?)", (str(int(time.time())),))
@@ -477,6 +526,17 @@ PAGE = PAGE_TEMPLATE.replace("__BADGES__", json.dumps(["data:image/png;base64,iV
 @app.get("/")
 def index():
     return PAGE, 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}
+
+@app.get("/api/players")
+def all_players():
+    """Every player in the database: account_id and nickname. Read-only.
+    ?format=txt returns one 'nick<TAB>account_id' line per player."""
+    with db_lock, db() as c:
+        rows = c.execute("SELECT aid, nick FROM players ORDER BY nick COLLATE NOCASE").fetchall()
+    if request.args.get("format") == "txt":
+        body = "\n".join(f"{r['nick']}\t{r['aid']}" for r in rows) + "\n"
+        return body, 200, {"Content-Type": "text/plain; charset=utf-8"}
+    return jsonify(count=len(rows), players=[{"nick": r["nick"], "account_id": r["aid"]} for r in rows])
 
 @app.get("/api/health")
 def health():
