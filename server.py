@@ -43,6 +43,17 @@ def db():
     c.row_factory = sqlite3.Row
     return c
 
+_migrated = False
+def migrate():
+    global _migrated
+    if _migrated:
+        return
+    with db() as c:
+        cols = [r["name"] for r in c.execute("PRAGMA table_info(results)")]
+        if "wins" not in cols:
+            c.execute("ALTER TABLE results ADD COLUMN wins REAL DEFAULT 0")
+    _migrated = True
+
 def init_db():
     with db() as c:
         c.executescript("""
@@ -51,10 +62,11 @@ def init_db():
         CREATE TABLE IF NOT EXISTS baseline (period TEXT, aid INTEGER, tank_id INTEGER,
             b REAL, w REAL, d REAL, f REAL, s REAL, c REAL, PRIMARY KEY(period, aid, tank_id));
         CREATE TABLE IF NOT EXISTS results (period TEXT, aid INTEGER, battles REAL, wn8 REAL,
-            avg_dmg REAL, updated INTEGER, PRIMARY KEY(period, aid));
+            avg_dmg REAL, updated INTEGER, wins REAL DEFAULT 0, PRIMARY KEY(period, aid));
         CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
         CREATE TABLE IF NOT EXISTS clan_scan (clan_id INTEGER PRIMARY KEY, checked INTEGER, match INTEGER, name TEXT, tag TEXT);
         """)
+    migrate()
 
 # ---------- period: Monday 13:00 Europe/Berlin ----------
 def period_info(now=None):
@@ -205,10 +217,10 @@ def poll_batch():
                     v = vals(t)
                     c.execute("INSERT OR REPLACE INTO baseline VALUES(?,?,?,?,?,?,?,?,?)",
                               (per, aid, t["tank_id"], v["b"], v["w"], v["d"], v["f"], v["s"], v["c"]))
-                c.execute("INSERT OR REPLACE INTO results VALUES(?,?,0,0,0,?)", (per, aid, now))
+                c.execute("INSERT OR REPLACE INTO results VALUES(?,?,0,0,0,?,0)", (per, aid, now))
                 continue
             base = {r["tank_id"]: r for r in c.execute("SELECT * FROM baseline WHERE period=? AND aid=?", (per, aid))}
-            tot = ws = wb = dsum = 0.0
+            tot = ws = wb = dsum = wsum = 0.0
             for t in tanks:
                 v = vals(t)
                 bs = base.get(t["tank_id"])
@@ -216,12 +228,12 @@ def poll_batch():
                 dl = {k: v[k] - b0[k] for k in v}
                 if dl["b"] <= 0:
                     continue
-                tot += dl["b"]; dsum += dl["d"]
+                tot += dl["b"]; dsum += dl["d"]; wsum += dl["w"]
                 e = EXP.get(str(t["tank_id"]))
                 if e:
                     ws += wn8_tank(dl, e) * dl["b"]; wb += dl["b"]
-            c.execute("INSERT OR REPLACE INTO results VALUES(?,?,?,?,?,?)",
-                      (per, aid, tot, ws / wb if wb else 0.0, dsum / tot if tot else 0.0, now))
+            c.execute("INSERT OR REPLACE INTO results VALUES(?,?,?,?,?,?,?)",
+                      (per, aid, tot, ws / wb if wb else 0.0, dsum / tot if tot else 0.0, now, wsum))
 
 
 # ---------- clan discovery (Blitz clans API) ----------
@@ -464,7 +476,7 @@ def rating():
         limit = 100
     per = period_info()
     with db_lock, db() as c:
-        rows = c.execute("""SELECT p.aid, p.nick, r.battles, r.wn8, r.avg_dmg, r.updated
+        rows = c.execute("""SELECT p.aid, p.nick, r.battles, r.wn8, r.avg_dmg, r.updated, r.wins
                             FROM players p JOIN results r ON r.aid = p.aid AND r.period = ?
                             WHERE r.battles > 0""", (per["key"],)).fetchall()
         last = c.execute("SELECT v FROM meta WHERE k='last_cycle'").fetchone()
@@ -475,7 +487,9 @@ def rating():
         period_start=per["start"].isoformat(), period_end=per["end"].isoformat(),
         last_cycle=int(last["v"]) if last else None,
         players=[{"nick": r["nick"], "account_id": r["aid"], "battles": int(r["battles"]),
-                  "wn8": round(r["wn8"]), "avg_dmg": round(r["avg_dmg"]), "updated": r["updated"]} for r in rows],
+                  "wn8": round(r["wn8"]), "avg_dmg": round(r["avg_dmg"]),
+                  "winrate": round(100.0 * r["wins"] / r["battles"], 2) if r["battles"] else 0.0,
+                  "updated": r["updated"]} for r in rows],
     )
 
 
@@ -517,7 +531,7 @@ td.nick{text-align:left;max-width:0;overflow:hidden;text-overflow:ellipsis;white
 <main>
   <div id="err" class="err"></div>
   <div id="pod" class="podium"></div>
-  <table><thead><tr><th>#</th><th style="text-align:left">Ник</th><th>Бои</th><th id="vh">WN8</th></tr></thead>
+  <table><thead><tr><th>#</th><th style="text-align:left">Ник</th><th>Бои</th><th>ВР %</th><th id="vh">WN8</th></tr></thead>
   <tbody id="rows"></tbody></table>
 </main>
 <script>
@@ -540,11 +554,11 @@ function render(){
     pod+='<div class="card" style="border-color:'+c+';margin-top:'+margins[k]+'">'+
       '<img src="'+MEDAL_IMG[k]+'" alt="" style="height:'+sizes[k]+'px;width:auto">'+
       '<div class="nick" style="color:'+c+'">'+esc(p.nick)+'</div>'+
-      '<div class="sub" style="color:'+c+'">'+p.battles+' боёв</div>'+
+      '<div class="sub" style="color:'+c+'">'+p.battles+' боёв · '+p.winrate+'%</div>'+
       '<div class="val" style="color:'+c+'">'+val(p)+'</div></div>'});
   document.getElementById("pod").innerHTML=pod;
   document.getElementById("rows").innerHTML=rest.map((p,i)=>
-    '<tr><td>'+(i+4)+'</td><td class="nick">'+esc(p.nick)+'</td><td>'+p.battles+'</td><td>'+val(p)+'</td></tr>').join("");
+    '<tr><td>'+(i+4)+'</td><td class="nick">'+esc(p.nick)+'</td><td>'+p.battles+'</td><td>'+p.winrate+'%</td><td>'+val(p)+'</td></tr>').join("");
   const m=store.meta;
   if(m){document.getElementById("meta").textContent="неделя с "+new Date(m.period_start).toLocaleDateString("ru-RU")+" 13:00 · обновлено "+new Date(m.last_cycle*1000).toLocaleTimeString("ru-RU")}
 }
