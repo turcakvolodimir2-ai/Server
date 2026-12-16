@@ -323,7 +323,16 @@ def discover_clan_members():
     for kc in keyword_clans:
         if kc not in anchor_clans:
             anchor_clans.append(kc)
-    for aid in load_anchor_ids():
+    # every manually listed account is also an anchor: its clan is always taken in full
+    manual_names = {n.lower() for n in load_nicks_file()}
+    with db_lock, db() as c:
+        manual_aids = [r["aid"] for r in c.execute("SELECT aid, nick FROM players")
+                       if r["nick"] and r["nick"].lower() in manual_names]
+    anchor_ids = []
+    for aid in load_anchor_ids() + manual_aids:
+        if aid not in anchor_ids:
+            anchor_ids.append(aid)
+    for aid in anchor_ids:
         try:
             data = wg("clans/accountinfo/", {"account_id": aid}) or {}
         except ApiError:
