@@ -545,8 +545,15 @@ def health():
         p = c.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
     with db_lock, db() as c:
         disc = c.execute("SELECT v FROM meta WHERE k='tournament_discover'").fetchone()
+        cyc = c.execute("SELECT v FROM meta WHERE k='last_cycle'").fetchone()
+        err = c.execute("SELECT v FROM meta WHERE k='last_error'").fetchone()
+        last_disc = c.execute("SELECT v FROM meta WHERE k='last_discover'").fetchone()
     return jsonify(ok=True, players=n, unresolved=p, period=period_info()["key"],
-                   discover=(disc["v"] if disc else None))
+                   discover=(disc["v"] if disc else None),
+                   last_cycle=(int(cyc["v"]) if cyc else None),
+                   last_discover=(int(last_disc["v"]) if last_disc else None),
+                   last_error=(err["v"] if err else None),
+                   server_time=int(time.time()))
 
 init_db()
 _started = False
