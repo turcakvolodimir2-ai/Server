@@ -189,7 +189,8 @@ def poll_batch():
     if not aids:
         return
     per = period_info()["key"]
-    batch = [aids[(_cursor + k) % len(aids)] for k in range(min(POLL_BATCH, len(aids)))]
+    size = max(POLL_BATCH, -(-len(aids) // ROUND_MINUTES))   # ceil(players / minutes per round)
+    batch = [aids[(_cursor + k) % len(aids)] for k in range(min(size, len(aids)))]
     _cursor = (_cursor + len(batch)) % len(aids)
     for aid in batch:
         try:
@@ -279,7 +280,8 @@ CLAN_KEYWORDS = [k.strip().lower() for k in os.environ.get(
 
 PLAYERS_FILE = os.environ.get("PLAYERS_FILE", os.path.join(HERE, "players.txt"))
 DISCOVERY = os.environ.get("DISCOVERY", "0") == "1"
-NICKS_SYNC = os.environ.get("NICKS_SYNC", "0") == "1"   # off: do not resolve nicks.txt, use players.txt only   # off: work only with the fixed player list
+NICKS_SYNC = os.environ.get("NICKS_SYNC", "1") == "1"   # resolve the nicks in nicks.txt to account ids
+ROUND_MINUTES = int(os.environ.get("ROUND_MINUTES", "5"))  # one full poll round takes about this long   # off: work only with the fixed player list
 RENAME_EVERY = int(os.environ.get("RENAME_EVERY", "3600"))
 
 ANCHORS_FILE = os.environ.get("ANCHORS_FILE", os.path.join(HERE, "anchors.txt"))
