@@ -278,7 +278,8 @@ CLAN_KEYWORDS = [k.strip().lower() for k in os.environ.get(
     "CLAN_KEYWORDS", "cup,champions,tournament,турнир,autumn games,winter games,summer games,league,лига,топ,pro").split(",") if k.strip()]
 
 PLAYERS_FILE = os.environ.get("PLAYERS_FILE", os.path.join(HERE, "players.txt"))
-DISCOVERY = os.environ.get("DISCOVERY", "0") == "1"   # off: work only with the fixed player list
+DISCOVERY = os.environ.get("DISCOVERY", "0") == "1"
+NICKS_SYNC = os.environ.get("NICKS_SYNC", "0") == "1"   # off: do not resolve nicks.txt, use players.txt only   # off: work only with the fixed player list
 RENAME_EVERY = int(os.environ.get("RENAME_EVERY", "3600"))
 
 ANCHORS_FILE = os.environ.get("ANCHORS_FILE", os.path.join(HERE, "anchors.txt"))
@@ -413,7 +414,8 @@ def worker():
             c.execute("INSERT OR REPLACE INTO meta VALUES('last_error',?)", (("players file: " + str(ex))[:200],))
     while True:
         try:
-            sync_players()
+            if NICKS_SYNC:
+                sync_players()   # off by default: only the fixed list in players.txt is used
             if time.time() - _last_rename > RENAME_EVERY:
                 refresh_nicks_of_known()
                 _last_rename = time.time()
