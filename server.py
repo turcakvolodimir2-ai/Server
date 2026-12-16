@@ -125,6 +125,21 @@ def fetch_tanks(aid):
     return (data or {}).get(str(aid)) or []
 
 # ---------- background worker ----------
+def load_players_file():
+    """Load the fixed player list (nick<TAB>account_id). Players already in the database are kept."""
+    if not os.path.exists(PLAYERS_FILE):
+        return 0
+    rows = []
+    with open(PLAYERS_FILE, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) == 2 and parts[1].strip().isdigit():
+                rows.append((int(parts[1].strip()), parts[0].strip()))
+    with db_lock, db() as c:
+        for aid, nick in rows:
+            c.execute("INSERT OR IGNORE INTO players(aid,nick,updated) VALUES(?,?,0)", (aid, nick))
+    return len(rows)
+
 def load_nicks_file():
     if not os.path.exists(NICKS_FILE):
         return []
@@ -262,6 +277,10 @@ SCAN_RECHECK_DAYS = int(os.environ.get("SCAN_RECHECK_DAYS", "7"))
 CLAN_KEYWORDS = [k.strip().lower() for k in os.environ.get(
     "CLAN_KEYWORDS", "cup,champions,tournament,турнир,autumn games,winter games,summer games,league,лига,топ,pro").split(",") if k.strip()]
 
+PLAYERS_FILE = os.environ.get("PLAYERS_FILE", os.path.join(HERE, "players.txt"))
+DISCOVERY = os.environ.get("DISCOVERY", "0") == "1"   # off: work only with the fixed player list
+RENAME_EVERY = int(os.environ.get("RENAME_EVERY", "3600"))
+
 ANCHORS_FILE = os.environ.get("ANCHORS_FILE", os.path.join(HERE, "anchors.txt"))
 
 def load_anchor_ids():
@@ -384,14 +403,23 @@ def discover_clan_members():
         c.execute("INSERT OR REPLACE INTO meta VALUES('last_discover',?)", (str(int(time.time())),))
     return added
 
+_last_rename = 0
 def worker():
+    global _last_rename
+    try:
+        load_players_file()
+    except Exception as ex:
+        with db_lock, db() as c:
+            c.execute("INSERT OR REPLACE INTO meta VALUES('last_error',?)", (("players file: " + str(ex))[:200],))
     while True:
         try:
             sync_players()
-            refresh_nicks_of_known()
+            if time.time() - _last_rename > RENAME_EVERY:
+                refresh_nicks_of_known()
+                _last_rename = time.time()
             with db_lock, db() as c:
                 row = c.execute("SELECT v FROM meta WHERE k='last_discover'").fetchone()
-            if not row or time.time() - int(row["v"]) > DISCOVER_EVERY:
+            if DISCOVERY and (not row or time.time() - int(row["v"]) > DISCOVER_EVERY):
                 try:
                     discover_clan_members()
                 except Exception as ex:  # keep the worker alive; try again tomorrow
