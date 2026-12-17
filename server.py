@@ -14,8 +14,9 @@ Config (environment variables):
   POLL_EVERY       seconds between cycles (default 60)
   REQ_DELAY        seconds between API calls (default 0.25)
   RATE_PER_MIN     requests per minute per client IP (default 120)
+  ADMIN_TOKEN      password for /admin (user list, ban/unban); admin is disabled if empty
 """
-import json, os, sqlite3, threading, time, datetime as dt
+import hmac, json, os, re, sqlite3, threading, time, datetime as dt
 from collections import defaultdict, deque
 from zoneinfo import ZoneInfo
 import requests
@@ -31,6 +32,7 @@ POLL_BATCH = int(os.environ.get("POLL_BATCH", "100"))
 POLL_EVERY = int(os.environ.get("POLL_EVERY", "60"))
 REQ_DELAY = float(os.environ.get("REQ_DELAY", "0.25"))
 RATE_PER_MIN = int(os.environ.get("RATE_PER_MIN", "120"))
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")   # password for /admin (admin is OFF if empty)
 FIELDS = "tank_id,all.battles,all.wins,all.damage_dealt,all.frags,all.survived_battles,all.spotted,all.dropped_capture_points"
 BERLIN = ZoneInfo("Europe/Berlin")
 
@@ -88,6 +90,7 @@ def wn8_tank(dl, e):
     exp_def = e["expDef"] if e["expDef"] > 0 else 0.001
     rD, rF, rS = dmg / e["expDmg"], fr / e["expFrag"], sp / e["expSpot"]
     rE, rW = de / exp_def, wr / e["expWinRate"]
+    rD, rF, rS, rE, rW = (min(x, cap) for x, cap in ((rD, 3.0), (rF, 3.0), (rS, 3.0), (rE, 3.0), (rW, 2.0)))
     Dc = max(0.0, (rD - 0.22) / 0.78)
     Fc = max(0.0, min(Dc + 0.2, (rF - 0.12) / 0.88))
     Sc = max(0.0, min(Dc + 0.1, (rS - 0.38) / 0.62))
@@ -226,7 +229,7 @@ def poll_batch():
                 bs = base.get(t["tank_id"])
                 b0 = dict(b=bs["b"], w=bs["w"], d=bs["d"], f=bs["f"], s=bs["s"], c=bs["c"]) if bs else dict(b=0, w=0, d=0, f=0, s=0, c=0)
                 dl = {k: v[k] - b0[k] for k in v}
-                if dl["b"] <= 0:
+                if dl["b"] <= 0 or min(dl.values()) < 0:
                     continue
                 tot += dl["b"]; dsum += dl["d"]; wsum += dl["w"]
                 e = EXP.get(str(t["tank_id"]))
@@ -293,7 +296,8 @@ CLAN_KEYWORDS = [k.strip().lower() for k in os.environ.get(
 PLAYERS_FILE = os.environ.get("PLAYERS_FILE", os.path.join(HERE, "players.txt"))
 DISCOVERY = os.environ.get("DISCOVERY", "0") == "1"
 NICKS_SYNC = os.environ.get("NICKS_SYNC", "1") == "1"   # resolve the nicks in nicks.txt to account ids
-ROUND_MINUTES = int(os.environ.get("ROUND_MINUTES", "5"))  # one full poll round takes about this long   # off: work only with the fixed player list
+ROUND_MINUTES = int(os.environ.get("ROUND_MINUTES", "5"))
+MIN_BATTLES = int(os.environ.get("MIN_BATTLES", "10"))   # players need at least this many battles in the week to be listed  # one full poll round takes about this long   # off: work only with the fixed player list
 RENAME_EVERY = int(os.environ.get("RENAME_EVERY", "3600"))
 
 ANCHORS_FILE = os.environ.get("ANCHORS_FILE", os.path.join(HERE, "anchors.txt"))
@@ -478,7 +482,7 @@ def rating():
     with db_lock, db() as c:
         rows = c.execute("""SELECT p.aid, p.nick, r.battles, r.wn8, r.avg_dmg, r.updated, r.wins
                             FROM players p JOIN results r ON r.aid = p.aid AND r.period = ?
-                            WHERE r.battles > 0""", (per["key"],)).fetchall()
+                            WHERE r.battles >= ?""", (per["key"], MIN_BATTLES)).fetchall()
         last = c.execute("SELECT v FROM meta WHERE k='last_cycle'").fetchone()
     key = (lambda r: (r["avg_dmg"], r["battles"])) if mode == "dmg" else (lambda r: (r["wn8"], r["battles"]))
     rows = sorted(rows, key=key, reverse=True)[:limit]
@@ -593,6 +597,138 @@ def all_players():
         return body, 200, {"Content-Type": "text/plain; charset=utf-8"}
     return jsonify(count=len(rows), players=[{"nick": r["nick"], "account_id": r["aid"]} for r in rows])
 
+# ---------- mod users + bans ----------
+def init_users():
+    with db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS users (aid INTEGER, iid TEXT, nick TEXT, first_seen INTEGER,
+            last_seen INTEGER, hits INTEGER DEFAULT 1, PRIMARY KEY(aid, iid));
+        CREATE TABLE IF NOT EXISTS bans (kind TEXT, val TEXT, reason TEXT, ts INTEGER, src TEXT,
+            PRIMARY KEY(kind, val));
+        """)
+
+@app.get("/api/hello")
+def hello():
+    """Called by the mod: registers nick + account id + install id, answers {banned: bool}."""
+    try:
+        aid = int(request.args.get("aid", ""))
+    except ValueError:
+        return jsonify(banned=False)
+    iid = re.sub(r"[^0-9a-zA-Z]", "", request.args.get("iid", ""))[:64]
+    nick = (request.args.get("nick", "") or "").strip()[:40]
+    if aid <= 0 or aid > 10**12 or not iid:
+        return jsonify(banned=False)
+    now = int(time.time())
+    with db_lock, db() as c:
+        c.execute("""INSERT INTO users(aid, iid, nick, first_seen, last_seen, hits) VALUES(?,?,?,?,?,1)
+                     ON CONFLICT(aid, iid) DO UPDATE SET nick=excluded.nick,
+                     last_seen=excluded.last_seen, hits=hits+1""", (aid, iid, nick, now, now))
+        ba = c.execute("SELECT 1 FROM bans WHERE kind='aid' AND val=?", (str(aid),)).fetchone()
+        bi = c.execute("SELECT 1 FROM bans WHERE kind='iid' AND val=?", (iid,)).fetchone()
+        if ba and not bi:   # banned account on a new install -> ban that install too
+            c.execute("INSERT OR IGNORE INTO bans(kind,val,reason,ts,src) VALUES('iid',?,?,?,?)",
+                      (iid, "linked", now, str(aid)))
+    return jsonify(banned=bool(ba or bi))
+
+def _admin_ok():
+    if not ADMIN_TOKEN:
+        return False
+    t = request.headers.get("Authorization", "")
+    t = t[7:] if t.startswith("Bearer ") else ""
+    ok = hmac.compare_digest(t.encode(), ADMIN_TOKEN.encode())
+    if not ok:
+        time.sleep(1)   # slow down password guessing
+    return ok
+
+@app.get("/admin")
+def admin_page():
+    return ADMIN_PAGE, 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}
+
+@app.get("/admin/api/users")
+def admin_users():
+    if not _admin_ok():
+        return jsonify(error="unauthorized"), 401
+    with db_lock, db() as c:
+        rows = c.execute("""SELECT aid, MIN(first_seen) f, MAX(last_seen) l, COUNT(*) installs, SUM(hits) hits,
+                (SELECT nick FROM users u2 WHERE u2.aid=u.aid ORDER BY last_seen DESC LIMIT 1) nick
+                FROM users u GROUP BY aid ORDER BY l DESC""").fetchall()
+        bans = {r["val"]: r for r in c.execute("SELECT val, reason, ts FROM bans WHERE kind='aid'")}
+    out, seen = [], set()
+    for r in rows:
+        b = bans.get(str(r["aid"])); seen.add(str(r["aid"]))
+        out.append(dict(aid=r["aid"], nick=r["nick"], first=r["f"], last=r["l"], installs=r["installs"],
+                        hits=r["hits"], banned=bool(b), reason=(b["reason"] if b else "")))
+    for v, b in bans.items():   # banned ids that never connected
+        if v not in seen:
+            out.append(dict(aid=int(v), nick="", first=b["ts"], last=b["ts"], installs=0, hits=0,
+                            banned=True, reason=b["reason"]))
+    return jsonify(count=len(out), banned=sum(1 for o in out if o["banned"]), users=out)
+
+@app.post("/admin/api/ban")
+def admin_ban():
+    if not _admin_ok():
+        return jsonify(error="unauthorized"), 401
+    d = request.get_json(silent=True) or {}
+    try:
+        aid = int(d.get("aid"))
+    except (TypeError, ValueError):
+        return jsonify(error="bad aid"), 400
+    reason = str(d.get("reason", ""))[:200]
+    now = int(time.time())
+    with db_lock, db() as c:
+        c.execute("INSERT OR REPLACE INTO bans(kind,val,reason,ts,src) VALUES('aid',?,?,?,NULL)", (str(aid), reason, now))
+        for (iid,) in c.execute("SELECT iid FROM users WHERE aid=?", (aid,)).fetchall():
+            c.execute("INSERT OR IGNORE INTO bans(kind,val,reason,ts,src) VALUES('iid',?,?,?,?)",
+                      (iid, reason, now, str(aid)))
+    return jsonify(ok=True)
+
+@app.post("/admin/api/unban")
+def admin_unban():
+    if not _admin_ok():
+        return jsonify(error="unauthorized"), 401
+    d = request.get_json(silent=True) or {}
+    try:
+        aid = int(d.get("aid"))
+    except (TypeError, ValueError):
+        return jsonify(error="bad aid"), 400
+    with db_lock, db() as c:
+        c.execute("DELETE FROM bans WHERE (kind='aid' AND val=?) OR src=?", (str(aid), str(aid)))
+    return jsonify(ok=True)
+
+ADMIN_PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Admin</title><style>
+body{margin:0;background:#15171c;color:#e6e8ec;font:14px/1.4 system-ui,Arial,sans-serif;padding:12px}
+input,button{font:inherit;padding:7px 10px;border-radius:6px;border:1px solid #3a3d46;background:#22252c;color:#fff}
+button{cursor:pointer}.r{background:#b8201c;border-color:#b8201c}.g{background:#2fb35a;border-color:#2fb35a}
+table{width:100%;border-collapse:collapse;margin-top:10px}td,th{padding:6px 8px;border-bottom:1px solid #2b2d33;text-align:left}
+tr.b td{background:#3a1614}.m{color:#8d9199;font-size:12px}#bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+</style></head><body>
+<div id="bar"><input id="tok" type="password" placeholder="Admin password"><button id="go">Login</button>
+<input id="q" placeholder="Search nick / ID" style="display:none"><input id="mid" placeholder="Ban by ID" style="display:none;width:130px">
+<button id="mb" class="r" style="display:none">Ban</button><span id="info" class="m"></span></div>
+<table id="t"></table>
+<script>
+var T=sessionStorage.getItem("adm")||"",D=[];
+function api(p,b){return fetch(p,{method:b?"POST":"GET",headers:{"Authorization":"Bearer "+T,"Content-Type":"application/json"},body:b?JSON.stringify(b):undefined}).then(function(r){if(r.status==401){throw new Error("Wrong password")}return r.json()})}
+function ts(x){return x?new Date(x*1000).toLocaleString():""}
+function load(){api("/admin/api/users").then(function(j){D=j.users;sessionStorage.setItem("adm",T);
+ ["q","mid","mb"].forEach(function(i){document.getElementById(i).style.display=""});
+ document.getElementById("info").textContent=j.count+" users, "+j.banned+" banned";draw()}).catch(function(e){document.getElementById("info").textContent=e.message})}
+function draw(){var q=document.getElementById("q").value.toLowerCase(),t=document.getElementById("t");t.textContent="";
+ var h=document.createElement("tr");["Nick","ID","First seen","Last seen","Installs","Status",""].forEach(function(x){var th=document.createElement("th");th.textContent=x;h.appendChild(th)});t.appendChild(h);
+ D.filter(function(u){return !q||String(u.aid).indexOf(q)>=0||(u.nick||"").toLowerCase().indexOf(q)>=0}).forEach(function(u){
+  var tr=document.createElement("tr");if(u.banned)tr.className="b";
+  [u.nick,u.aid,ts(u.first),ts(u.last),u.installs,u.banned?"BLOCKED"+(u.reason?" ("+u.reason+")":""):"ok"].forEach(function(x){var td=document.createElement("td");td.textContent=x;tr.appendChild(td)});
+  var td=document.createElement("td"),b=document.createElement("button");
+  if(u.banned){b.textContent="Unban";b.className="g";b.onclick=function(){api("/admin/api/unban",{aid:u.aid}).then(load)}}
+  else{b.textContent="Ban";b.className="r";b.onclick=function(){var r=prompt("Reason (optional) for "+u.nick+" / "+u.aid,"");if(r===null)return;api("/admin/api/ban",{aid:u.aid,reason:r}).then(load)}}
+  td.appendChild(b);tr.appendChild(td);t.appendChild(tr)})}
+document.getElementById("go").onclick=function(){T=document.getElementById("tok").value;load()};
+document.getElementById("q").oninput=draw;
+document.getElementById("mb").onclick=function(){var v=document.getElementById("mid").value.trim();if(!/^\d+$/.test(v))return;api("/admin/api/ban",{aid:+v,reason:"manual"}).then(function(){document.getElementById("mid").value="";load()})};
+if(T)load();
+</script></body></html>"""
+
 @app.get("/api/health")
 def health():
     with db_lock, db() as c:
@@ -611,6 +747,7 @@ def health():
                    server_time=int(time.time()))
 
 init_db()
+init_users()
 _started = False
 def start_background():
     global _started
