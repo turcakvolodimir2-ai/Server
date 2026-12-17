@@ -492,11 +492,13 @@ def migrate2():
             PRIMARY KEY(aid, tank_id));
         CREATE TABLE IF NOT EXISTS clans (clan_id INTEGER PRIMARY KEY, name TEXT, tag TEXT, members INTEGER,
             tourney INTEGER DEFAULT 0, scanned INTEGER DEFAULT 0, scanned_at INTEGER DEFAULT 0,
-            score REAL DEFAULT 0, active INTEGER DEFAULT 0, admitted INTEGER DEFAULT 0);
+            score REAL DEFAULT 0, active INTEGER DEFAULT 0, admitted INTEGER DEFAULT 0, fails INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS cmembers (clan_id INTEGER, aid INTEGER, nick TEXT, dmg REAL, PRIMARY KEY(clan_id, aid));
         CREATE INDEX IF NOT EXISTS ix_players_checked ON players(pri, checked);
-        CREATE INDEX IF NOT EXISTS ix_clans_scan ON clans(scanned, tourney);
         """)
+        if "fails" not in {r["name"] for r in c.execute("PRAGMA table_info(clans)")}:   # database from the previous version
+            c.execute("ALTER TABLE clans ADD COLUMN fails INTEGER DEFAULT 0")
+        c.execute("CREATE INDEX IF NOT EXISTS ix_clans_scan ON clans(scanned, tourney)")
 
 def meta_get(k):
     with db_lock, db() as c:
@@ -668,8 +670,8 @@ def scan_clan(cid):
                     act.append((aid, inf.get("nickname") or nicks.get(aid) or "", dmg / b))
     except ApiError as e:
         meta_set("scan_error", str(e)[:200])
-        with db_lock, db() as c:
-            c.execute("UPDATE clans SET scanned_at=? WHERE clan_id=?", (now, cid))
+        with db_lock, db() as c:   # a clan that fails 3 times is skipped for good (disbanded or hidden)
+            c.execute("UPDATE clans SET scanned_at=?, fails=fails+1, scanned=CASE WHEN fails+1>=3 THEN 1 ELSE 0 END WHERE clan_id=?", (now, cid))
         return False
     top = sorted((x[2] for x in act), reverse=True)[:10]
     score = sum(top) / len(top) if len(act) >= 3 else 0.0
@@ -682,12 +684,12 @@ def scan_clan(cid):
 
 def scan_step(budget):
     deadline = time.time() + budget
-    while time.time() < deadline:
+    errors = 0
+    while time.time() < deadline and errors < 5:     # one bad clan must not stop the scan; 5 errors in a row do
         with db_lock, db() as c:
             row = c.execute("SELECT clan_id FROM clans WHERE scanned=0 ORDER BY tourney DESC, scanned_at ASC LIMIT 1").fetchone()
         if row:
-            if not scan_clan(row["clan_id"]):
-                break
+            errors = 0 if scan_clan(row["clan_id"]) else errors + 1
         elif not fetch_clan_page():
             break
 
