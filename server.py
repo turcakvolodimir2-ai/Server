@@ -17,6 +17,7 @@ Config (environment variables):
   MOD_ADOPT        1 (default): every account that opens the mod joins the rating; 0 turns it off
   CLAN_DISCOVERY   1 (default): score clans, add players from the strongest clans first, then weaker ones
   MAX_PLAYERS      players taken from clans (default 5000, 0 = unlimited)
+  MIN_ACCOUNT_BATTLES  lifetime battles needed to be rated (default 5000); players who entered their nick in the mod are exempt
   CHECK_EVERY      seconds between checks of one player (default 300, keeps the data under 10 minutes)
   ADMIN_TOKEN      password for /admin (user list, ban/unban); admin is disabled if empty
 """
@@ -472,7 +473,8 @@ CLANS_PER_CYCLE = int(os.environ.get("CLANS_PER_CYCLE", "3"))  # clans admitted 
 ADMIT_MIN_SCANNED = int(os.environ.get("ADMIT_MIN_SCANNED", "200"))  # clans to score before admission starts
 MAX_CLAN_PAGES = int(os.environ.get("MAX_CLAN_PAGES", "300"))  # pages of 100 clans
 ACTIVE_DAYS = int(os.environ.get("ACTIVE_DAYS", "30"))         # a member counts if he played within this many days
-MIN_TOTAL_BATTLES = int(os.environ.get("MIN_TOTAL_BATTLES", "1000"))
+MIN_ACCOUNT_BATTLES = int(os.environ.get("MIN_ACCOUNT_BATTLES", "5000"))   # lifetime battles needed to be rated; mod users are exempt
+MIN_TOTAL_BATTLES = MIN_ACCOUNT_BATTLES
 MIN_CLAN_MEMBERS = int(os.environ.get("MIN_CLAN_MEMBERS", "5"))
 TOURNEY_BONUS = float(os.environ.get("TOURNEY_BONUS", "100000"))   # tournament clans are admitted first
 RESCAN_DAYS = int(os.environ.get("RESCAN_DAYS", "7"))
@@ -587,6 +589,8 @@ def poll_cycle(budget):
         due = [r["aid"] for r in c.execute(
             "SELECT aid FROM players WHERE checked < ? ORDER BY pri, checked LIMIT 20000", (int(time.time()) - CHECK_EVERY,))]
     need = []
+    with db_lock, db() as c:
+        mod_aids = {r["aid"] for r in c.execute("SELECT DISTINCT aid FROM users")}
     for i in range(0, len(due), 100):
         if time.time() > deadline:
             break
@@ -606,6 +610,10 @@ def poll_cycle(budget):
                     c.execute("UPDATE players SET checked=? WHERE aid=?", (now, aid))
                 continue
             b, _, _ = _acc_stats(info)
+            if b < MIN_ACCOUNT_BATTLES and aid not in mod_aids:   # too few lifetime battles: not rated, no tanks/stats call
+                with db_lock, db() as c:
+                    c.execute("UPDATE players SET checked=?, btot=? WHERE aid=?", (now, b, aid))
+                continue
             if check_player(aid, b, per, now):
                 need.append((aid, b))
     for aid, b in need:
@@ -733,14 +741,18 @@ def get_stats():
     per = period_info()["key"]
     with db_lock, db() as c:
         found = c.execute("SELECT COUNT(*) FROM players").fetchone()[0]
-        listed = c.execute("SELECT COUNT(*) FROM results WHERE period=? AND battles>=?", (per, MIN_BATTLES)).fetchone()[0]
+        listed = c.execute("""SELECT COUNT(*) FROM results r JOIN players p ON p.aid=r.aid
+                              WHERE r.period=? AND r.battles>=? AND (p.btot>=? OR p.aid IN (SELECT aid FROM users))""",
+                           (per, MIN_BATTLES, MIN_ACCOUNT_BATTLES)).fetchone()[0]
+        small = c.execute("""SELECT COUNT(*) FROM players WHERE btot>=0 AND btot<? AND aid NOT IN (SELECT aid FROM users)""",
+                          (MIN_ACCOUNT_BATTLES,)).fetchone()[0]
         fresh = c.execute("SELECT COUNT(*) FROM players WHERE checked>=?", (now - 600,)).fetchone()[0]
         waiting = c.execute("SELECT COUNT(*) FROM players WHERE checked=0").fetchone()[0]
         oldest = c.execute("SELECT MIN(checked) FROM players WHERE checked>0").fetchone()[0]
         cl = c.execute("SELECT COUNT(*), COALESCE(SUM(scanned),0), COALESCE(SUM(admitted),0) FROM clans").fetchone()
         mod = c.execute("SELECT COUNT(DISTINCT aid) FROM users").fetchone()[0]
         from_clans = c.execute("SELECT COUNT(*) FROM players WHERE src LIKE 'clan:%'").fetchone()[0]
-    return {"found": found, "in_rating": listed, "from_clans": from_clans, "mod_users": mod,
+    return {"found": found, "in_rating": listed, "excluded_small": small, "from_clans": from_clans, "mod_users": mod,
             "fresh_10min": fresh, "waiting_first_check": waiting,
             "oldest_check_age": (now - oldest) if oldest else None,
             "clans_known": cl[0], "clans_scored": cl[1], "clans_admitted": cl[2],
@@ -801,7 +813,9 @@ def rating():
     with db_lock, db() as c:
         rows = c.execute("""SELECT p.aid, p.nick, r.battles, r.wn8, r.avg_dmg, r.updated, r.wins
                             FROM players p JOIN results r ON r.aid = p.aid AND r.period = ?
-                            WHERE r.battles >= ?""", (per["key"], MIN_BATTLES)).fetchall()
+                            WHERE r.battles >= ?
+                              AND (p.btot >= ? OR p.aid IN (SELECT aid FROM users))""",
+                         (per["key"], MIN_BATTLES, MIN_ACCOUNT_BATTLES)).fetchall()
         last = c.execute("SELECT v FROM meta WHERE k='last_cycle'").fetchone()
     key = (lambda r: (r["avg_dmg"], r["battles"])) if mode == "dmg" else (lambda r: (r["wn8"], r["battles"]))
     rows = sorted(rows, key=key, reverse=True)[:limit]
