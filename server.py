@@ -501,7 +501,7 @@ CLAN_PLAYER_WINRATE = float(os.environ.get("CLAN_PLAYER_WINRATE", "60"))   # cla
 CLAN_WINRATE = float(os.environ.get("CLAN_WINRATE", "60"))                  # clans: average win rate (%) of the members needed to be admitted
 TOURNEY_BONUS = float(os.environ.get("TOURNEY_BONUS", "100000"))   # tournament clans are admitted first
 RESCAN_DAYS = int(os.environ.get("RESCAN_DAYS", "7"))
-ACC_FIELDS = "nickname,last_battle_time,statistics.all.battles,statistics.all.damage_dealt"
+ACC_FIELDS = "nickname,last_battle_time,statistics.all.battles,statistics.all.wins,statistics.all.damage_dealt"
 
 def migrate2():
     with db() as c:
@@ -1183,6 +1183,91 @@ document.getElementById("q").oninput=draw;
 document.getElementById("mb").onclick=function(){var v=document.getElementById("mid").value.trim();if(!/^\d+$/.test(v))return;api("/admin/api/ban",{aid:+v,reason:"manual"}).then(function(){document.getElementById("mid").value="";load()})};
 if(T)load();
 </script></body></html>"""
+
+# ---------- clans: tag, status and the reason it passed or not ----------
+def clan_status(r):
+    """Human-readable result for one clan (from the clans table)."""
+    if r["admitted"]:
+        return "принят"
+    if not r["scanned"]:
+        return "ещё не оценён"
+    if (r["active"] or 0) < 3:
+        return "меньше 3 прошедших игроков"
+    if (r["wr"] or 0) < CLAN_WINRATE:
+        return "винрейт ниже %d%%" % CLAN_WINRATE
+    if (r["score"] or 0) <= 0:
+        return "оценка 0"
+    return "ожидает приёма"
+
+@app.get("/api/clans")
+def clans_list():
+    """Every scored clan: tag, name, members, win rate of the members who pass, and the result.
+    ?status=passed | failed | all (default all). ?limit=N (default 200, max 2000)."""
+    status = request.args.get("status", "all")
+    try:
+        limit = max(1, min(2000, int(request.args.get("limit", 200))))
+    except ValueError:
+        limit = 200
+    with db_lock, db() as c:
+        rows = c.execute("""SELECT clan_id, tag, name, members, scanned, active, wr, score, admitted, tourney
+                            FROM clans WHERE scanned=1 OR admitted=1
+                            ORDER BY admitted DESC, wr DESC, score DESC LIMIT ?""", (limit,)).fetchall()
+    out = []
+    for r in rows:
+        st = clan_status(r)
+        if status == "passed" and not r["admitted"]:
+            continue
+        if status == "failed" and r["admitted"]:
+            continue
+        out.append({"clan_id": r["clan_id"], "tag": r["tag"], "name": r["name"], "members": r["members"],
+                    "active_passed": r["active"], "win_rate": round(r["wr"] or 0, 1),
+                    "score": round(r["score"] or 0), "tourney": bool(r["tourney"]),
+                    "passed": bool(r["admitted"]), "result": st})
+    return jsonify(count=len(out), clans=out)
+
+CLANS_PAGE = """<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AURA FARMING — кланы</title>
+<style>
+body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;background:#0b0c10;color:#e6e8ec;padding:14px}
+h1{font-size:18px;margin:0 0 10px}
+.tabs{display:flex;gap:6px;margin-bottom:10px}
+button{background:#22252d;color:#fff;border:0;border-radius:6px;padding:7px 12px;font-weight:700;cursor:pointer}
+button.on{background:#7a3fd0}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:6px 5px;border-bottom:1px solid #22252d;text-align:right}
+th:nth-child(-n+3),td:nth-child(-n+3){text-align:left}
+.ok{color:#3ddc63}.no{color:#ff6b6b}.tg{font-weight:800}
+.meta{font-size:12px;color:#9aa3b2;margin-bottom:8px}
+</style></head>
+<body>
+<h1>Кланы: тег, результат проверки</h1>
+<div class="tabs"><button id="a" class="on">Все</button><button id="p">Прошли</button><button id="f">Не прошли</button></div>
+<div class="meta" id="meta">загрузка…</div>
+<table><thead><tr><th>Тег</th><th>Название</th><th>Ид</th><th>Участн.</th><th>Прошли</th><th>ВР %</th><th>Оценка</th><th>Итог</th></tr></thead>
+<tbody id="rows"></tbody></table>
+<script>
+var mode="all";
+function fmt(n){return (n===null||n===undefined)?'—':Number(n).toLocaleString('ru-RU')}
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
+async function load(){
+  var r=await fetch('/api/clans?status='+mode+'&limit=2000',{cache:'no-store'}); var j=await r.json();
+  document.getElementById('meta').textContent='всего: '+j.count;
+  document.getElementById('rows').innerHTML=j.clans.map(function(c){
+    return '<tr><td class="tg">'+esc(c.tag)+'</td><td>'+esc(c.name)+'</td><td>'+c.clan_id+'</td><td>'+c.members+
+      '</td><td>'+c.active_passed+'</td><td>'+c.win_rate+'%</td><td>'+fmt(c.score)+'</td><td class="'+(c.passed?'ok':'no')+'">'+esc(c.result)+'</td></tr>'}).join('');
+}
+function set(m){mode=m;['a','p','f'].forEach(function(x){document.getElementById(x).classList.toggle('on',x==={all:'a',passed:'p',failed:'f'}[m])});load()}
+document.getElementById('a').onclick=function(){set('all')};
+document.getElementById('p').onclick=function(){set('passed')};
+document.getElementById('f').onclick=function(){set('failed')};
+load(); setInterval(load,60000);
+</script></body></html>"""
+
+@app.get("/clans")
+def clans_page():
+    return CLANS_PAGE, 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}
 
 @app.get("/api/health")
 def health():
