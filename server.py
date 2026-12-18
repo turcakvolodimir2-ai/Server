@@ -546,9 +546,9 @@ def _acc_wins(info):
     return int(st.get("wins") or 0)
 
 # The rating filters (one place, used by the rating, the stats page and the counts):
-#  - mod users always pass;
+#  - mod users and players from nicks.txt (src='list') always pass;
 #  - otherwise lifetime battles >= MIN_ACCOUNT_BATTLES and lifetime win rate >= MIN_ACCOUNT_WINRATE.
-RATED_SQL = ("(p.aid IN (SELECT aid FROM users) OR "
+RATED_SQL = ("(p.aid IN (SELECT aid FROM users) OR p.src = 'list' OR "
              "(p.btot >= ? AND p.btot > 0 AND 100.0 * p.wtot / p.btot >= ?))")
 NOT_BANNED_SQL = ("CAST(p.aid AS TEXT) NOT IN (SELECT val FROM bans WHERE kind='aid') "
                   "AND p.aid NOT IN (SELECT aid FROM excluded) AND p.forgotten=0")
