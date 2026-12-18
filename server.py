@@ -15,7 +15,7 @@ Config (environment variables):
   REQ_DELAY        seconds between API calls (default 0.25)
   RATE_PER_MIN     requests per minute per client IP (default 120)
   MOD_ADOPT        1 (default): every account that opens the mod joins the rating; 0 turns it off
-  CLAN_DISCOVERY   1 (default): score clans, add players from the strongest clans first, then weaker ones
+  CLAN_DISCOVERY   0 (default, off): score clans, add players from the strongest clans first, then weaker ones
   MAX_PLAYERS      players taken from clans (default 5000, 0 = unlimited)
   MIN_ACCOUNT_BATTLES  lifetime battles needed to be rated (default 5000); players who entered their nick in the mod are exempt
   CHECK_EVERY      seconds between checks of one player (default 300, keeps the data under 10 minutes)
@@ -488,7 +488,7 @@ CHECK_EVERY = int(os.environ.get("CHECK_EVERY", "300"))        # each player is 
 POLL_BUDGET = int(os.environ.get("POLL_BUDGET", "120"))        # seconds per cycle spent on polling
 DISCOVER_BUDGET = int(os.environ.get("DISCOVER_BUDGET", "60"))  # seconds per cycle spent on clan scanning (when polling is caught up)
 MIN_DISCOVER = 15                                              # scanning slice when polling is behind
-CLAN_DISCOVERY = os.environ.get("CLAN_DISCOVERY", "1") == "1"
+CLAN_DISCOVERY = os.environ.get("CLAN_DISCOVERY", "0") == "1"   # off: no search of players by clans
 CLANS_PER_CYCLE = int(os.environ.get("CLANS_PER_CYCLE", "3"))  # clans admitted per cycle, best score first
 ADMIT_MIN_SCANNED = int(os.environ.get("ADMIT_MIN_SCANNED", "200"))  # clans to score before admission starts
 MAX_CLAN_PAGES = int(os.environ.get("MAX_CLAN_PAGES", "2500"))  # pages of 100 clans
