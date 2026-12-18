@@ -167,15 +167,23 @@ def rating(limit=100, show_all=False):
 
 
 def status():
+    now = int(time.time())
     with db_lock:
         total = db.execute("SELECT COUNT(*) FROM players").fetchone()[0]
         mod = db.execute("SELECT COUNT(*) FROM players WHERE source='mod'").fetchone()[0]
         unres = db.execute("SELECT COUNT(*) FROM players WHERE account_id IS NULL AND unresolved>=3").fetchone()[0]
-        waiting = db.execute("SELECT COUNT(*) FROM players WHERE checked_at IS NULL").fetchone()[0]
+        waiting = db.execute("SELECT COUNT(*) FROM players WHERE checked_at IS NULL AND account_id IS NOT NULL").fetchone()[0]
+        found = db.execute("SELECT COUNT(*) FROM players WHERE account_id IS NOT NULL").fetchone()[0]
+        fresh = db.execute("SELECT COUNT(*) FROM players WHERE checked_at>?", (now - 600,)).fetchone()[0]
+        oldest = db.execute("SELECT MIN(checked_at) FROM players WHERE checked_at IS NOT NULL").fetchone()[0]
+    in_rating = len(rating(100000))
     return {"ok": state["last_error"] is None, "period": state["period"],
             "last_cycle": state["last_cycle"], "last_error": state["last_error"],
-            "players": total, "mod_users": mod, "unresolved": unres,
-            "waiting_first_check": waiting, "server_time": int(time.time())}
+            "players": total, "unresolved": unres, "server_time": now,
+            "stats": {"found": found, "fresh_10min": fresh, "in_rating": in_rating,
+                      "mod_users": mod, "waiting_first_check": waiting,
+                      "oldest_check_age": (now - oldest) if oldest else None,
+                      "min_battles": MIN_BATTLES}}
 
 
 class Handler(BaseHTTPRequestHandler):
