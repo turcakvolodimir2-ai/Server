@@ -142,6 +142,8 @@ def wg(path, params):
             time.sleep(1)
             raise ApiError("network")
         if j.get("status") == "ok":
+            global LAST_META
+            LAST_META = j.get("meta") or {}
             return j.get("data")
         msg = (j.get("error") or {}).get("message", "")
         if msg == "REQUEST_LIMIT_EXCEEDED":
@@ -489,7 +491,7 @@ MIN_DISCOVER = 15                                              # scanning slice 
 CLAN_DISCOVERY = os.environ.get("CLAN_DISCOVERY", "1") == "1"
 CLANS_PER_CYCLE = int(os.environ.get("CLANS_PER_CYCLE", "3"))  # clans admitted per cycle, best score first
 ADMIT_MIN_SCANNED = int(os.environ.get("ADMIT_MIN_SCANNED", "200"))  # clans to score before admission starts
-MAX_CLAN_PAGES = int(os.environ.get("MAX_CLAN_PAGES", "2000"))  # pages of 100 clans
+MAX_CLAN_PAGES = int(os.environ.get("MAX_CLAN_PAGES", "2500"))  # pages of 100 clans
 ACTIVE_DAYS = int(os.environ.get("ACTIVE_DAYS", "0"))         # 0 = off: no activity-days check for clan members
 MIN_ACCOUNT_BATTLES = int(os.environ.get("MIN_ACCOUNT_BATTLES", "5000"))   # lifetime battles needed to be rated; mod users are exempt
 MIN_TOTAL_BATTLES = MIN_ACCOUNT_BATTLES
@@ -672,15 +674,28 @@ def _kw(name, tag):
     text = f"{name or ''} {tag or ''}".lower()
     return any(k in text for k in CLAN_KEYWORDS)
 
+LAST_META = {}
+
 def fetch_clan_page():
-    """Add the next page of clans/list to the clans table. False when the pass is finished or the API failed."""
+    """Add the next page of clans/list to the clans table. False when the pass is finished or the API failed.
+    Pages are read from the NEWEST end of the list (highest clan_id first), so new clans are checked first."""
     now = int(time.time())
     done = meta_get("clan_pass_done")
     if done and now - int(done) < RESCAN_DAYS * 86400:
         return False
-    page = int(meta_get("clan_page") or 1)
+    step = int(meta_get("clan_page") or 1)            # how many pages were already read in this pass
     try:
-        items = [x for x in _list_items(wg("clans/list/", {"limit": 100, "page_no": page}) or [])
+        total = int(meta_get("clan_total") or 0)
+        if not total:                                 # first call of a pass: ask for the total number of clans
+            wg("clans/list/", {"limit": 100, "page_no": 1})
+            total = int((LAST_META or {}).get("total") or 0)
+            if total:
+                meta_set("clan_total", total)
+        last_page = max(1, -(-total // 100)) if total else 1
+        page = last_page - (step - 1)                  # newest pages first, then older ones
+        if page < 1:
+            page = 0
+        items = [] if page < 1 else [x for x in _list_items(wg("clans/list/", {"limit": 100, "page_no": page}) or [])
                  if isinstance(x, dict) and x.get("clan_id")]
     except ApiError as e:
         meta_set("scan_error", str(e)[:200])
@@ -692,13 +707,14 @@ def fetch_clan_page():
             tiny = 1 if (m is not None and m < MIN_CLAN_MEMBERS and not t) else 0
             c.execute("INSERT OR IGNORE INTO clans(clan_id,name,tag,members,tourney,scanned,scanned_at) VALUES(?,?,?,?,?,?,?)",
                       (it["clan_id"], it.get("name"), it.get("tag"), m, t, tiny, now if tiny else 0))
-    if not items or page >= MAX_CLAN_PAGES:
+    if not items or step >= MAX_CLAN_PAGES:
         meta_set("clan_pass_done", now)
         meta_set("clan_page", 1)
+        meta_set("clan_total", 0)
         with db_lock, db() as c:      # next pass re-scores the clans that were not admitted yet
             c.execute("UPDATE clans SET scanned=0 WHERE admitted=0 AND score>0 AND scanned_at < ?", (now - RESCAN_DAYS * 86400,))
     else:
-        meta_set("clan_page", page + 1)
+        meta_set("clan_page", step + 1)
     return bool(items)
 
 def scan_clan(cid):
