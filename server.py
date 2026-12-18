@@ -37,7 +37,7 @@ POLL_BATCH = int(os.environ.get("POLL_BATCH", "100"))
 POLL_EVERY = int(os.environ.get("POLL_EVERY", "20"))
 REQ_DELAY = float(os.environ.get("REQ_DELAY", "0.25"))
 RATE_PER_MIN = int(os.environ.get("RATE_PER_MIN", "120"))
-FORGET_DAYS = int(os.environ.get("FORGET_DAYS", "30"))   # no battle for this many days: the player is forgotten
+FORGET_DAYS = int(os.environ.get("FORGET_DAYS", "0"))   # 0 = off: nobody is forgotten for inactivity
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")   # password for /admin (admin is OFF if empty)
 FIELDS = "tank_id,all.battles,all.wins,all.damage_dealt,all.frags,all.survived_battles,all.spotted,all.dropped_capture_points"
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -490,7 +490,7 @@ CLAN_DISCOVERY = os.environ.get("CLAN_DISCOVERY", "1") == "1"
 CLANS_PER_CYCLE = int(os.environ.get("CLANS_PER_CYCLE", "3"))  # clans admitted per cycle, best score first
 ADMIT_MIN_SCANNED = int(os.environ.get("ADMIT_MIN_SCANNED", "200"))  # clans to score before admission starts
 MAX_CLAN_PAGES = int(os.environ.get("MAX_CLAN_PAGES", "2000"))  # pages of 100 clans
-ACTIVE_DAYS = int(os.environ.get("ACTIVE_DAYS", "30"))         # a member counts if he played within this many days
+ACTIVE_DAYS = int(os.environ.get("ACTIVE_DAYS", "0"))         # 0 = off: no activity-days check for clan members
 MIN_ACCOUNT_BATTLES = int(os.environ.get("MIN_ACCOUNT_BATTLES", "5000"))   # lifetime battles needed to be rated; mod users are exempt
 MIN_TOTAL_BATTLES = MIN_ACCOUNT_BATTLES
 MIN_ACCOUNT_WINRATE = float(os.environ.get("MIN_ACCOUNT_WINRATE", "60"))   # lifetime win rate (%) needed to be rated; mod users are exempt
@@ -651,7 +651,7 @@ def poll_cycle(budget):
             b, _, lbt = _acc_stats(info)
             w = _acc_wins(info)
             # no battle for FORGET_DAYS: the player is forgotten (not polled for tanks, not rated) until he plays again
-            forget = 1 if (lbt > 0 and lbt < now - FORGET_DAYS * 86400 and aid not in mod_aids) else 0
+            forget = 1 if (FORGET_DAYS > 0 and lbt > 0 and lbt < now - FORGET_DAYS * 86400 and aid not in mod_aids) else 0
             with db_lock, db() as c:
                 c.execute("UPDATE players SET btot=?, wtot=?, ltime=?, forgotten=? WHERE aid=?", (b, w, lbt, forget, aid))
             if aid in skip_aids or forget:
@@ -720,7 +720,7 @@ def scan_clan(cid):
                     continue
                 b, dmg, lbt = _acc_stats(inf)
                 w = _acc_wins(inf)
-                if b >= MIN_TOTAL_BATTLES and lbt >= now - ACTIVE_DAYS * 86400 and b > 0 \
+                if b >= MIN_TOTAL_BATTLES and (ACTIVE_DAYS <= 0 or lbt >= now - ACTIVE_DAYS * 86400) and b > 0 \
                         and 100.0 * w / b >= CLAN_PLAYER_WINRATE:
                     act.append((aid, inf.get("nickname") or nicks.get(aid) or "", dmg / b))
                     act_b += b
