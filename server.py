@@ -489,7 +489,7 @@ MIN_DISCOVER = 15                                              # scanning slice 
 CLAN_DISCOVERY = os.environ.get("CLAN_DISCOVERY", "1") == "1"
 CLANS_PER_CYCLE = int(os.environ.get("CLANS_PER_CYCLE", "3"))  # clans admitted per cycle, best score first
 ADMIT_MIN_SCANNED = int(os.environ.get("ADMIT_MIN_SCANNED", "200"))  # clans to score before admission starts
-MAX_CLAN_PAGES = int(os.environ.get("MAX_CLAN_PAGES", "300"))  # pages of 100 clans
+MAX_CLAN_PAGES = int(os.environ.get("MAX_CLAN_PAGES", "2000"))  # pages of 100 clans
 ACTIVE_DAYS = int(os.environ.get("ACTIVE_DAYS", "30"))         # a member counts if he played within this many days
 MIN_ACCOUNT_BATTLES = int(os.environ.get("MIN_ACCOUNT_BATTLES", "5000"))   # lifetime battles needed to be rated; mod users are exempt
 MIN_TOTAL_BATTLES = MIN_ACCOUNT_BATTLES
@@ -803,8 +803,17 @@ def get_stats():
         cl = c.execute("SELECT COUNT(*), COALESCE(SUM(scanned),0), COALESCE(SUM(admitted),0) FROM clans").fetchone()
         mod = c.execute("SELECT COUNT(DISTINCT aid) FROM users").fetchone()[0]
         from_clans = c.execute("SELECT COUNT(*) FROM players WHERE src LIKE 'clan:%'").fetchone()[0]
+        wr = c.execute("""SELECT SUM(CASE WHEN wr>0 THEN 1 ELSE 0 END), SUM(CASE WHEN wr>=50 THEN 1 ELSE 0 END),
+                                 SUM(CASE WHEN wr>=55 THEN 1 ELSE 0 END), SUM(CASE WHEN wr>=60 THEN 1 ELSE 0 END),
+                                 SUM(CASE WHEN wr>0 AND active>=3 THEN 1 ELSE 0 END)
+                          FROM clans WHERE scanned=1""").fetchone()
+        players_passing = c.execute("SELECT COUNT(*) FROM players WHERE btot>=? AND btot>0 AND 100.0*wtot/btot>=?",
+                                    (MIN_ACCOUNT_BATTLES, CLAN_PLAYER_WINRATE)).fetchone()[0]
     return {"found": found, "in_rating": listed, "excluded_small": small, "from_clans": from_clans, "mod_users": mod,
             "fresh_10min": fresh, "waiting_first_check": waiting,
+            "clan_wr": {"scanned": cl[1], "wr_above_0": wr[0] or 0, "wr_at_least_50": wr[1] or 0,
+                        "wr_at_least_55": wr[2] or 0, "wr_at_least_60": wr[3] or 0, "with_3_active": wr[4] or 0},
+            "players_passing_player_filter": players_passing,
             "oldest_check_age": (now - oldest) if oldest else None,
             "clans_known": cl[0], "clans_scored": cl[1], "clans_admitted": cl[2],
             "cap": MAX_PLAYERS or None, "cap_reached": bool(meta_get("cap_reached")) and bool(MAX_PLAYERS)}
