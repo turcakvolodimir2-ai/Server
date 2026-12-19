@@ -14,11 +14,6 @@ Config (environment variables):
   POLL_EVERY       seconds between cycles (default 60)
   REQ_DELAY        seconds between API calls (default 0.25)
   RATE_PER_MIN     requests per minute per client IP (default 120)
-  MOD_ADOPT        1 (default): every account that opens the mod joins the rating; 0 turns it off
-  CLAN_DISCOVERY   1 (default): score clans, add players from the strongest clans first, then weaker ones
-  MAX_PLAYERS      players taken from clans (default 5000, 0 = unlimited)
-  MIN_ACCOUNT_BATTLES  lifetime battles needed to be rated (default 5000); players who entered their nick in the mod are exempt
-  CHECK_EVERY      seconds between checks of one player (default 300, keeps the data under 10 minutes)
   ADMIN_TOKEN      password for /admin (user list, ban/unban); admin is disabled if empty
 """
 import hmac, json, os, re, sqlite3, threading, time, datetime as dt
@@ -34,38 +29,20 @@ NICKS_FILE = os.environ.get("NICKS_FILE", os.path.join(HERE, "nicks.txt"))
 EXP_FILE = os.environ.get("EXP_FILE", os.path.join(HERE, "tankexp.json"))
 DB_FILE = os.environ.get("DB_FILE", os.path.join(HERE, "rating.db"))
 POLL_BATCH = int(os.environ.get("POLL_BATCH", "100"))
-POLL_EVERY = int(os.environ.get("POLL_EVERY", "20"))
+POLL_EVERY = int(os.environ.get("POLL_EVERY", "60"))
 REQ_DELAY = float(os.environ.get("REQ_DELAY", "0.25"))
 RATE_PER_MIN = int(os.environ.get("RATE_PER_MIN", "120"))
-FORGET_DAYS = int(os.environ.get("FORGET_DAYS", "0"))   # 0 = off: nobody is forgotten for inactivity
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")   # password for /admin (admin is OFF if empty)
 FIELDS = "tank_id,all.battles,all.wins,all.damage_dealt,all.frags,all.survived_battles,all.spotted,all.dropped_capture_points"
 BERLIN = ZoneInfo("Europe/Berlin")
 
 app = Flask(__name__)
-class _ReadAwareLock:
-    """Like threading.Lock, but a thread can mark itself as a read-only request and skip the wait."""
-    def __init__(self):
-        self._l = threading.Lock()
-        self._tl = threading.local()
-    def bypass(self, on):
-        self._tl.bypass = on
-    def __enter__(self):
-        if not getattr(self._tl, "bypass", False):
-            self._l.acquire()
-        return self
-    def __exit__(self, *a):
-        if not getattr(self._tl, "bypass", False):
-            self._l.release()
-        return False
-
-db_lock = _ReadAwareLock()
+db_lock = threading.Lock()
 
 # ---------- storage ----------
 def db():
-    c = sqlite3.connect(DB_FILE, check_same_thread=False, timeout=30)
+    c = sqlite3.connect(DB_FILE, check_same_thread=False)
     c.row_factory = sqlite3.Row
-    c.execute("PRAGMA journal_mode=WAL")
     return c
 
 _migrated = False
@@ -92,7 +69,6 @@ def init_db():
         CREATE TABLE IF NOT EXISTS clan_scan (clan_id INTEGER PRIMARY KEY, checked INTEGER, match INTEGER, name TEXT, tag TEXT);
         """)
     migrate()
-    migrate2()
 
 # ---------- period: Monday 13:00 Europe/Berlin ----------
 def period_info(now=None):
@@ -134,16 +110,10 @@ class ApiError(Exception):
 def wg(path, params):
     params = dict(params, application_id=APP_ID)
     for attempt in range(4):
-        try:
-            r = requests.get(f"https://{HOST}/wotb/{path}", params=params, timeout=12)
-            time.sleep(REQ_DELAY)
-            j = r.json() if r.content else {}
-        except (requests.RequestException, ValueError):
-            time.sleep(1)
-            raise ApiError("network")
+        r = requests.get(f"https://{HOST}/wotb/{path}", params=params, timeout=12)
+        time.sleep(REQ_DELAY)
+        j = r.json() if r.content else {}
         if j.get("status") == "ok":
-            global LAST_META
-            LAST_META = j.get("meta") or {}
             return j.get("data")
         msg = (j.get("error") or {}).get("message", "")
         if msg == "REQUEST_LIMIT_EXCEEDED":
@@ -182,7 +152,7 @@ def load_players_file():
                 rows.append((int(parts[1].strip()), parts[0].strip()))
     with db_lock, db() as c:
         for aid, nick in rows:
-            c.execute("INSERT OR IGNORE INTO players(aid,nick,updated,pri,src) VALUES(?,?,0,0,'list')", (aid, nick))
+            c.execute("INSERT OR IGNORE INTO players(aid,nick,updated) VALUES(?,?,0)", (aid, nick))
     return len(rows)
 
 def load_nicks_file():
@@ -205,7 +175,7 @@ def sync_players():
         for n in todo:
             if n in found:
                 aid = found[n]
-                c.execute("INSERT OR IGNORE INTO players(aid,nick,updated,pri,src) VALUES(?,?,0,0,'list')", (aid, n))
+                c.execute("INSERT OR IGNORE INTO players(aid,nick,updated) VALUES(?,?,0)", (aid, n))
                 c.execute("DELETE FROM pending WHERE nick=?", (n,))
             else:
                 c.execute("INSERT OR REPLACE INTO pending(nick,checked) VALUES(?,?)", (n, now))
@@ -225,37 +195,6 @@ def refresh_nicks_of_known():
                 info = data.get(str(r["aid"]))
                 if info and info.get("nickname") and info["nickname"] != r["nick"]:
                     c.execute("UPDATE players SET nick=? WHERE aid=?", (info["nickname"], r["aid"]))
-
-# ---------- players who use the mod ----------
-MOD_ADOPT = os.environ.get("MOD_ADOPT", "1") == "1"   # every mod user joins the rating automatically
-MOD_ADOPT_MAX = int(os.environ.get("MOD_ADOPT_MAX", "200"))   # accounts verified per cycle
-
-def adopt_mod_users():
-    """Add accounts that called /api/hello to the rating. The account is checked with the
-    Wargaming API and the nickname comes from there, not from the client."""
-    now = int(time.time())
-    with db_lock, db() as c:
-        c.execute("CREATE TABLE IF NOT EXISTS mod_checked (aid INTEGER PRIMARY KEY, checked INTEGER)")
-        rows = c.execute("""SELECT DISTINCT u.aid FROM users u
-                            WHERE u.aid NOT IN (SELECT aid FROM players)
-                              AND u.aid NOT IN (SELECT val FROM bans WHERE kind='aid')
-                              AND u.aid NOT IN (SELECT aid FROM mod_checked WHERE checked > ?)
-                            LIMIT ?""", (now - 6 * 3600, MOD_ADOPT_MAX)).fetchall()
-    aids = [r["aid"] for r in rows]
-    for i in range(0, len(aids), 100):
-        chunk = aids[i:i + 100]
-        try:
-            data = wg("account/info/", {"account_id": ",".join(map(str, chunk)), "fields": "nickname"}) or {}
-        except ApiError:
-            continue   # retried next cycle
-        with db_lock, db() as c:
-            for aid in chunk:
-                info = data.get(str(aid))
-                if info and info.get("nickname"):
-                    c.execute("INSERT OR IGNORE INTO players(aid,nick,updated,pri,src) VALUES(?,?,0,0,'list')", (aid, info["nickname"]))
-                    c.execute("DELETE FROM mod_checked WHERE aid=?", (aid,))
-                else:
-                    c.execute("INSERT OR REPLACE INTO mod_checked VALUES(?,?)", (aid, now))
 
 _cursor = 0
 def poll_batch():
@@ -346,7 +285,7 @@ def _list_items(data):
     return []
 
 CLAN_CAP = int(os.environ.get("CLAN_CAP", "64"))
-MAX_PLAYERS = int(os.environ.get("MAX_PLAYERS", "5000"))   # 0 = no limit
+MAX_PLAYERS = int(os.environ.get("MAX_PLAYERS", "0"))   # 0 = no limit
 DISCOVER_EVERY = int(os.environ.get("DISCOVER_EVERY", str(24 * 3600)))
 
 SCAN_PAGES = int(os.environ.get("SCAN_PAGES", "5"))          # pages of clans/list (100 clans each) to check
@@ -473,7 +412,7 @@ def discover_clan_members():
                     continue
                 if MAX_PLAYERS and c.execute("SELECT COUNT(*) FROM players").fetchone()[0] >= MAX_PLAYERS:
                     break
-                cur = c.execute("INSERT OR IGNORE INTO players(aid,nick,updated,pri,src) VALUES(?,?,0,0,'list')", (aid, nick))
+                cur = c.execute("INSERT OR IGNORE INTO players(aid,nick,updated) VALUES(?,?,0)", (aid, nick))
                 added += cur.rowcount
     with db_lock, db() as c:
         c.execute("INSERT OR REPLACE INTO meta VALUES('tournament_discover',?)",
@@ -483,381 +422,36 @@ def discover_clan_members():
         c.execute("INSERT OR REPLACE INTO meta VALUES('last_discover',?)", (str(int(time.time())),))
     return added
 
-# ---------- v3: priority polling + best-first clan discovery ----------
-CHECK_EVERY = int(os.environ.get("CHECK_EVERY", "300"))        # each player is re-checked at least this often (seconds)
-POLL_BUDGET = int(os.environ.get("POLL_BUDGET", "120"))        # seconds per cycle spent on polling
-DISCOVER_BUDGET = int(os.environ.get("DISCOVER_BUDGET", "60"))  # seconds per cycle spent on clan scanning (when polling is caught up)
-MIN_DISCOVER = 15                                              # scanning slice when polling is behind
-CLAN_DISCOVERY = False   # clan search removed: nothing is taken from clans
-CLANS_PER_CYCLE = int(os.environ.get("CLANS_PER_CYCLE", "3"))  # clans admitted per cycle, best score first
-ADMIT_MIN_SCANNED = int(os.environ.get("ADMIT_MIN_SCANNED", "200"))  # clans to score before admission starts
-MAX_CLAN_PAGES = int(os.environ.get("MAX_CLAN_PAGES", "2500"))  # pages of 100 clans
-ACTIVE_DAYS = int(os.environ.get("ACTIVE_DAYS", "0"))         # 0 = off: no activity-days check for clan members
-MIN_ACCOUNT_BATTLES = int(os.environ.get("MIN_ACCOUNT_BATTLES", "5000"))   # lifetime battles needed to be rated; mod users are exempt
-MIN_TOTAL_BATTLES = MIN_ACCOUNT_BATTLES
-MIN_ACCOUNT_WINRATE = float(os.environ.get("MIN_ACCOUNT_WINRATE", "60"))   # lifetime win rate (%) needed to be rated; mod users are exempt
-MIN_CLAN_MEMBERS = int(os.environ.get("MIN_CLAN_MEMBERS", "5"))
-CLAN_PLAYER_WINRATE = float(os.environ.get("CLAN_PLAYER_WINRATE", "60"))   # clan players: lifetime win rate (%) needed
-CLAN_WINRATE = float(os.environ.get("CLAN_WINRATE", "60"))                  # clans: average win rate (%) of the members needed to be admitted
-TOURNEY_BONUS = float(os.environ.get("TOURNEY_BONUS", "100000"))   # tournament clans are admitted first
-RESCAN_DAYS = int(os.environ.get("RESCAN_DAYS", "7"))
-ACC_FIELDS = "nickname,last_battle_time,statistics.all.battles,statistics.all.wins,statistics.all.damage_dealt"
-
-def migrate2():
-    with db() as c:
-        cols = {r["name"] for r in c.execute("PRAGMA table_info(players)")}
-        for name, ddl in (("btot", "INTEGER DEFAULT -1"), ("wtot", "INTEGER DEFAULT -1"), ("ltime", "INTEGER DEFAULT -1"), ("forgotten", "INTEGER DEFAULT 0"), ("checked", "INTEGER DEFAULT 0"),
-                          ("pri", "INTEGER DEFAULT 3"), ("src", "TEXT")):
-            if name not in cols:
-                c.execute(f"ALTER TABLE players ADD COLUMN {name} {ddl}")
-                if name == "pri":
-                    c.execute("UPDATE players SET pri=1")   # players that already existed are the trusted list
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS last_tanks (aid INTEGER, tank_id INTEGER, b REAL, w REAL, d REAL, f REAL, s REAL, c REAL,
-            PRIMARY KEY(aid, tank_id));
-        CREATE TABLE IF NOT EXISTS clans (clan_id INTEGER PRIMARY KEY, name TEXT, tag TEXT, members INTEGER,
-            tourney INTEGER DEFAULT 0, scanned INTEGER DEFAULT 0, scanned_at INTEGER DEFAULT 0,
-            score REAL DEFAULT 0, active INTEGER DEFAULT 0, admitted INTEGER DEFAULT 0, fails INTEGER DEFAULT 0,
-            wr REAL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS cmembers (clan_id INTEGER, aid INTEGER, nick TEXT, dmg REAL, PRIMARY KEY(clan_id, aid));
-        CREATE INDEX IF NOT EXISTS ix_players_checked ON players(pri, checked);
-        """)
-        if "fails" not in {r["name"] for r in c.execute("PRAGMA table_info(clans)")}:   # database from the previous version
-            c.execute("ALTER TABLE clans ADD COLUMN fails INTEGER DEFAULT 0")
-        if "wr" not in [r["name"] for r in c.execute("PRAGMA table_info(clans)")]:
-            c.execute("ALTER TABLE clans ADD COLUMN wr REAL DEFAULT 0")
-        c.execute("CREATE INDEX IF NOT EXISTS ix_clans_scan ON clans(scanned, tourney)")
-
-def meta_get(k):
-    with db_lock, db() as c:
-        r = c.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
-    return r["v"] if r else None
-
-def meta_set(k, v):
-    with db_lock, db() as c:
-        c.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (k, str(v)))
-
-def _acc_stats(info):
-    st = ((info or {}).get("statistics") or {}).get("all") or {}
-    return int(st.get("battles") or 0), float(st.get("damage_dealt") or 0), int((info or {}).get("last_battle_time") or 0)
-
-def _acc_wins(info):
-    st = ((info or {}).get("statistics") or {}).get("all") or {}
-    return int(st.get("wins") or 0)
-
-# The rating filters (one place, used by the rating, the stats page and the counts):
-#  - mod users always pass;
-#  - otherwise lifetime battles >= MIN_ACCOUNT_BATTLES and lifetime win rate >= MIN_ACCOUNT_WINRATE.
-RATED_SQL = "1=1"          # no lifetime battles / win rate rule for the rating
-RATED_ARGS = ()
-NOT_BANNED_SQL = ("CAST(p.aid AS TEXT) NOT IN (SELECT val FROM bans WHERE kind='aid') "
-                  "AND p.aid NOT IN (SELECT aid FROM excluded) AND p.forgotten=0")
-
-# --- polling: one account/info call per 100 players tells who played; only those get the expensive tanks/stats call ---
-def check_player(aid, b_now, per, now):
-    """Return True if tanks/stats must be fetched for this player."""
-    with db_lock, db() as c:
-        p = c.execute("SELECT btot FROM players WHERE aid=?", (aid,)).fetchone()
-        if not p:
-            return False
-        have = c.execute("SELECT 1 FROM baseline WHERE period=? AND aid=? LIMIT 1", (per, aid)).fetchone()
-        same = p["btot"] == b_now
-        if have and same:
-            c.execute("UPDATE results SET updated=? WHERE period=? AND aid=?", (now, per, aid))
-            c.execute("UPDATE players SET checked=? WHERE aid=?", (now, aid))
-            return False
-        if not have and same and c.execute("SELECT 1 FROM last_tanks WHERE aid=? LIMIT 1", (aid,)).fetchone():
-            # new week, nothing played since the last snapshot: the snapshot is the baseline
-            c.execute("INSERT OR REPLACE INTO baseline SELECT ?,aid,tank_id,b,w,d,f,s,c FROM last_tanks WHERE aid=?", (per, aid))
-            c.execute("INSERT OR REPLACE INTO results VALUES(?,?,0,0,0,?,0)", (per, aid, now))
-            c.execute("UPDATE players SET checked=? WHERE aid=?", (now, aid))
-            return False
-    return True
-
-def process_player(aid, b_now, per):
-    try:
-        tanks = fetch_tanks(aid)
-    except ApiError:
-        return False
-    now = int(time.time())
-    with db_lock, db() as c:
-        have = c.execute("SELECT 1 FROM baseline WHERE period=? AND aid=? LIMIT 1", (per, aid)).fetchone()
-        fresh_baseline = False
-        if not have:
-            if c.execute("SELECT 1 FROM last_tanks WHERE aid=? LIMIT 1", (aid,)).fetchone():
-                c.execute("INSERT OR REPLACE INTO baseline SELECT ?,aid,tank_id,b,w,d,f,s,c FROM last_tanks WHERE aid=?", (per, aid))
-            else:
-                for t in tanks:
-                    v = vals(t)
-                    c.execute("INSERT OR REPLACE INTO baseline VALUES(?,?,?,?,?,?,?,?,?)",
-                              (per, aid, t["tank_id"], v["b"], v["w"], v["d"], v["f"], v["s"], v["c"]))
-                c.execute("INSERT OR REPLACE INTO results VALUES(?,?,0,0,0,?,0)", (per, aid, now))
-                fresh_baseline = True
-        if not fresh_baseline:
-            base = {r["tank_id"]: r for r in c.execute("SELECT * FROM baseline WHERE period=? AND aid=?", (per, aid))}
-            tot = ws = wb = dsum = wsum = 0.0
-            for t in tanks:
-                v = vals(t)
-                bs = base.get(t["tank_id"])
-                b0 = dict(b=bs["b"], w=bs["w"], d=bs["d"], f=bs["f"], s=bs["s"], c=bs["c"]) if bs else dict(b=0, w=0, d=0, f=0, s=0, c=0)
-                dl = {k: v[k] - b0[k] for k in v}
-                if dl["b"] <= 0 or min(dl.values()) < 0:
-                    continue
-                tot += dl["b"]; dsum += dl["d"]; wsum += dl["w"]
-                e = EXP.get(str(t["tank_id"]))
-                if e:
-                    ws += wn8_tank(dl, e) * dl["b"]; wb += dl["b"]
-            c.execute("INSERT OR REPLACE INTO results VALUES(?,?,?,?,?,?,?)",
-                      (per, aid, tot, ws / wb if wb else 0.0, dsum / tot if tot else 0.0, now, wsum))
-        c.execute("DELETE FROM last_tanks WHERE aid=?", (aid,))
-        c.executemany("INSERT OR REPLACE INTO last_tanks VALUES(?,?,?,?,?,?,?,?)",
-                      [(aid, t["tank_id"], *(vals(t)[k] for k in ("b", "w", "d", "f", "s", "c"))) for t in tanks])
-        if b_now is None:
-            c.execute("UPDATE players SET checked=? WHERE aid=?", (now, aid))
-        else:
-            c.execute("UPDATE players SET checked=?, btot=? WHERE aid=?", (now, b_now, aid))
-    return True
-
-def poll_cycle(budget):
-    """Check every player due (oldest first, best tier first). Returns how many are still overdue."""
-    deadline = time.time() + budget
-    per = period_info()["key"]
-    with db_lock, db() as c:
-        c.execute("UPDATE players SET pri=0 WHERE pri>0 AND aid IN (SELECT aid FROM users)")
-        due = [r["aid"] for r in c.execute(
-            "SELECT aid FROM players WHERE checked < ? ORDER BY pri, checked LIMIT 20000", (int(time.time()) - CHECK_EVERY,))]
-    need = []
-    with db_lock, db() as c:
-        mod_aids = {r["aid"] for r in c.execute("SELECT DISTINCT aid FROM users")}
-        skip_aids = {r["aid"] for r in c.execute("SELECT aid FROM excluded")}
-        skip_aids |= {r["aid"] for r in c.execute("SELECT aid FROM players WHERE forgotten=1")}
-    for i in range(0, len(due), 100):
-        if time.time() > deadline:
-            break
-        chunk = due[i:i + 100]
-        try:
-            data = wg("account/info/", {"account_id": ",".join(map(str, chunk)), "fields": ACC_FIELDS}) or {}
-        except ApiError as e:
-            meta_set("poll_error", str(e)[:200])
-            if "FIELD" in str(e).upper():      # fields not accepted: fall back to one tanks/stats call per player
-                need.extend((a, None) for a in chunk)
-            continue
-        now = int(time.time())
-        for aid in chunk:
-            info = data.get(str(aid))
-            if not info:                        # deleted or unavailable account
-                with db_lock, db() as c:
-                    c.execute("UPDATE players SET checked=? WHERE aid=?", (now, aid))
-                continue
-            b, _, lbt = _acc_stats(info)
-            w = _acc_wins(info)
-            # no battle for FORGET_DAYS: the player is forgotten (not polled for tanks, not rated) until he plays again
-            forget = 1 if (FORGET_DAYS > 0 and lbt > 0 and lbt < now - FORGET_DAYS * 86400 and aid not in mod_aids) else 0
-            with db_lock, db() as c:
-                c.execute("UPDATE players SET btot=?, wtot=?, ltime=?, forgotten=? WHERE aid=?", (b, w, lbt, forget, aid))
-            if aid in skip_aids or forget:
-                with db_lock, db() as c:
-                    c.execute("UPDATE players SET checked=? WHERE aid=?", (now, aid))
-                continue
-            if check_player(aid, b, per, now):
-                need.append((aid, b))
-    for aid, b in need:
-        if time.time() > deadline:
-            break
-        process_player(aid, b, per)
-    with db_lock, db() as c:
-        return c.execute("SELECT COUNT(*) FROM players WHERE checked < ?", (int(time.time()) - CHECK_EVERY,)).fetchone()[0]
-
-# --- clan discovery: score clans, admit the strongest first, move down to weaker ones ---
-def _kw(name, tag):
-    text = f"{name or ''} {tag or ''}".lower()
-    return any(k in text for k in CLAN_KEYWORDS)
-
-LAST_META = {}
-
-def fetch_clan_page():
-    """Add the next page of clans/list to the clans table. False when the pass is finished or the API failed.
-    Pages are read from the NEWEST end of the list (highest clan_id first), so new clans are checked first."""
-    now = int(time.time())
-    done = meta_get("clan_pass_done")
-    if done and now - int(done) < RESCAN_DAYS * 86400:
-        return False
-    step = int(meta_get("clan_page") or 1)            # how many pages were already read in this pass
-    try:
-        total = int(meta_get("clan_total") or 0)
-        if not total:                                 # first call of a pass: ask for the total number of clans
-            wg("clans/list/", {"limit": 100, "page_no": 1})
-            total = int((LAST_META or {}).get("total") or 0)
-            if total:
-                meta_set("clan_total", total)
-        last_page = max(1, -(-total // 100)) if total else 1
-        page = last_page - (step - 1)                  # newest pages first, then older ones
-        if page < 1:
-            page = 0
-        items = [] if page < 1 else [x for x in _list_items(wg("clans/list/", {"limit": 100, "page_no": page}) or [])
-                 if isinstance(x, dict) and x.get("clan_id")]
-    except ApiError as e:
-        meta_set("scan_error", str(e)[:200])
-        return False
-    with db_lock, db() as c:
-        for it in items:
-            m = it.get("members_count")
-            t = 1 if _kw(it.get("name"), it.get("tag")) else 0
-            tiny = 1 if (m is not None and m < MIN_CLAN_MEMBERS and not t) else 0
-            c.execute("INSERT OR IGNORE INTO clans(clan_id,name,tag,members,tourney,scanned,scanned_at) VALUES(?,?,?,?,?,?,?)",
-                      (it["clan_id"], it.get("name"), it.get("tag"), m, t, tiny, now if tiny else 0))
-    if not items or step >= MAX_CLAN_PAGES:
-        meta_set("clan_pass_done", now)
-        meta_set("clan_page", 1)
-        meta_set("clan_total", 0)
-        with db_lock, db() as c:      # next pass re-scores the clans that were not admitted yet
-            c.execute("UPDATE clans SET scanned=0 WHERE admitted=0 AND score>0 AND scanned_at < ?", (now - RESCAN_DAYS * 86400,))
-    else:
-        meta_set("clan_page", step + 1)
-    return bool(items)
-
-def scan_clan(cid):
-    """Score one clan: mean average damage of its 10 best active members. Two API calls."""
-    now = int(time.time())
-    try:
-        info = (wg("clans/info/", {"clan_id": cid, "extra": "members"}) or {}).get(str(cid)) or {}
-        members = _clan_members(info)
-        nicks = dict(members)
-        ids = [a for a, _ in members]
-        act = []
-        act_b = act_w = 0
-        for i in range(0, len(ids), 100):
-            chunk = ids[i:i + 100]
-            d = wg("account/info/", {"account_id": ",".join(map(str, chunk)), "fields": ACC_FIELDS}) or {}
-            for aid in chunk:
-                inf = d.get(str(aid))
-                if not inf:
-                    continue
-                b, dmg, lbt = _acc_stats(inf)
-                w = _acc_wins(inf)
-                if b >= MIN_TOTAL_BATTLES and (ACTIVE_DAYS <= 0 or lbt >= now - ACTIVE_DAYS * 86400) and b > 0 \
-                        and 100.0 * w / b >= CLAN_PLAYER_WINRATE:
-                    act.append((aid, inf.get("nickname") or nicks.get(aid) or "", dmg / b))
-                    act_b += b
-                    act_w += w
-    except ApiError as e:
-        meta_set("scan_error", str(e)[:200])
-        with db_lock, db() as c:   # a clan that fails 3 times is skipped for good (disbanded or hidden)
-            c.execute("UPDATE clans SET scanned_at=?, fails=fails+1, scanned=CASE WHEN fails+1>=3 THEN 1 ELSE 0 END WHERE clan_id=?", (now, cid))
-        return False
-    top = sorted((x[2] for x in act), reverse=True)[:10]
-    score = sum(top) / len(top) if len(act) >= 3 else 0.0
-    wr = 100.0 * act_w / act_b if act_b else 0.0           # clan win rate over the members that passed
-    with db_lock, db() as c:
-        c.execute("UPDATE clans SET scanned=1, scanned_at=?, score=?, active=?, tourney=MAX(tourney,?), wr=? WHERE clan_id=?",
-                  (now, score, len(act), 1 if clan_matches(info) else 0, wr, cid))
-        c.execute("DELETE FROM cmembers WHERE clan_id=?", (cid,))
-        c.executemany("INSERT OR REPLACE INTO cmembers VALUES(?,?,?,?)", [(cid, a, n, d) for a, n, d in act])
-    return True
-
-def scan_step(budget):
-    deadline = time.time() + budget
-    errors = 0
-    while time.time() < deadline and errors < 5:     # one bad clan must not stop the scan; 5 errors in a row do
-        with db_lock, db() as c:
-            row = c.execute("SELECT clan_id FROM clans WHERE scanned=0 ORDER BY tourney DESC, scanned_at ASC LIMIT 1").fetchone()
-        if row:
-            errors = 0 if scan_clan(row["clan_id"]) else errors + 1
-        elif not fetch_clan_page():
-            break
-
-def admit_step():
-    """Move the best not yet admitted clans into the rating: tournament clans first, then by score, down to weak ones."""
-    with db_lock, db() as c:
-        good = c.execute("SELECT COUNT(*) FROM clans WHERE scanned=1 AND score>0").fetchone()[0]
-        rows = c.execute("""SELECT clan_id, tourney, score FROM clans WHERE scanned=1 AND admitted=0 AND score>0
-                            AND wr >= ?
-                            ORDER BY score + tourney * ? DESC LIMIT ?""", (CLAN_WINRATE, TOURNEY_BONUS, CLANS_PER_CYCLE)).fetchall()
-    if (good < ADMIT_MIN_SCANNED and not meta_get("clan_pass_done")) or not rows:
-        return 0
-    added = 0
-    for r in rows:
-        with db_lock, db() as c:
-            n = c.execute("SELECT COUNT(*) FROM players").fetchone()[0]
-            if MAX_PLAYERS and n >= MAX_PLAYERS:
-                meta_set("cap_reached", int(time.time()))
-                break
-            rank = c.execute("SELECT COUNT(*) FROM clans WHERE admitted=1").fetchone()[0]
-            pri = 1 if (r["tourney"] or rank < 100) else 2 if rank < 500 else 3
-            for m in c.execute("SELECT aid, nick FROM cmembers WHERE clan_id=? ORDER BY dmg DESC", (r["clan_id"],)).fetchall():
-                if MAX_PLAYERS and n + added >= MAX_PLAYERS:
-                    break
-                if not m["nick"]:
-                    continue
-                cur = c.execute("INSERT OR IGNORE INTO players(aid,nick,updated,pri,src) VALUES(?,?,0,?,?)",
-                                (m["aid"], m["nick"], pri, "clan:%d" % r["clan_id"]))
-                added += cur.rowcount
-            c.execute("UPDATE clans SET admitted=1 WHERE clan_id=?", (r["clan_id"],))
-    return added
-
-def cleanup_old_periods():
-    per = period_info()["key"]
-    if meta_get("cleaned") != per:
-        with db_lock, db() as c:
-            c.execute("DELETE FROM baseline WHERE period < ?", (per,))
-        meta_set("cleaned", per)
-
-def get_stats():
-    now = int(time.time())
-    per = period_info()["key"]
-    with db_lock, db() as c:
-        found = c.execute("SELECT COUNT(*) FROM players").fetchone()[0]
-        listed = c.execute("""SELECT COUNT(*) FROM results r JOIN players p ON p.aid=r.aid
-                              WHERE r.period=? AND r.battles>=? AND """ + NOT_BANNED_SQL + """ AND """ + RATED_SQL + """""",
-                           (per, MIN_BATTLES) + RATED_ARGS).fetchone()[0]
-        small = c.execute("""SELECT COUNT(*) FROM players WHERE btot>=0 AND btot<? AND aid NOT IN (SELECT aid FROM users)""",
-                          (MIN_ACCOUNT_BATTLES,)).fetchone()[0]
-        fresh = c.execute("SELECT COUNT(*) FROM players WHERE checked>=?", (now - 600,)).fetchone()[0]
-        waiting = c.execute("SELECT COUNT(*) FROM players WHERE checked=0").fetchone()[0]
-        oldest = c.execute("SELECT MIN(checked) FROM players WHERE checked>0").fetchone()[0]
-        cl = c.execute("SELECT COUNT(*), COALESCE(SUM(scanned),0), COALESCE(SUM(admitted),0) FROM clans").fetchone()
-        mod = c.execute("SELECT COUNT(DISTINCT aid) FROM users").fetchone()[0]
-        from_clans = c.execute("SELECT COUNT(*) FROM players WHERE src LIKE 'clan:%'").fetchone()[0]
-        wr = c.execute("""SELECT SUM(CASE WHEN wr>0 THEN 1 ELSE 0 END), SUM(CASE WHEN wr>=50 THEN 1 ELSE 0 END),
-                                 SUM(CASE WHEN wr>=55 THEN 1 ELSE 0 END), SUM(CASE WHEN wr>=60 THEN 1 ELSE 0 END),
-                                 SUM(CASE WHEN wr>0 AND active>=3 THEN 1 ELSE 0 END)
-                          FROM clans WHERE scanned=1""").fetchone()
-        players_passing = c.execute("SELECT COUNT(*) FROM players WHERE btot>=? AND btot>0 AND 100.0*wtot/btot>=?",
-                                    (MIN_ACCOUNT_BATTLES, CLAN_PLAYER_WINRATE)).fetchone()[0]
-    return {"found": found, "in_rating": listed, "excluded_small": small, "from_clans": from_clans, "mod_users": mod,
-            "fresh_10min": fresh, "waiting_first_check": waiting,
-            "clan_wr": {"scanned": cl[1], "wr_above_0": wr[0] or 0, "wr_at_least_50": wr[1] or 0,
-                        "wr_at_least_55": wr[2] or 0, "wr_at_least_60": wr[3] or 0, "with_3_active": wr[4] or 0},
-            "players_passing_player_filter": players_passing,
-            "oldest_check_age": (now - oldest) if oldest else None,
-            "clans_known": cl[0], "clans_scored": cl[1], "clans_admitted": cl[2],
-            "cap": MAX_PLAYERS or None, "cap_reached": bool(meta_get("cap_reached")) and bool(MAX_PLAYERS)}
-
 _last_rename = 0
 def worker():
     global _last_rename
     try:
         load_players_file()
     except Exception as ex:
-        meta_set("last_error", "players file: " + str(ex)[:180])
+        with db_lock, db() as c:
+            c.execute("INSERT OR REPLACE INTO meta VALUES('last_error',?)", (("players file: " + str(ex))[:200],))
     while True:
         try:
             if NICKS_SYNC:
-                sync_players()
+                sync_players()   # off by default: only the fixed list in players.txt is used
             if time.time() - _last_rename > RENAME_EVERY:
                 refresh_nicks_of_known()
                 _last_rename = time.time()
-            if MOD_ADOPT:
-                adopt_mod_users()
-            backlog = poll_cycle(POLL_BUDGET)
-            meta_set("backlog", backlog)
-            if CLAN_DISCOVERY:
-                admit_step()
-                scan_step(MIN_DISCOVER if backlog else DISCOVER_BUDGET)
-            cleanup_old_periods()
-            meta_set("last_cycle", int(time.time()))
+            with db_lock, db() as c:
+                row = c.execute("SELECT v FROM meta WHERE k='last_discover'").fetchone()
+            if DISCOVERY and (not row or time.time() - int(row["v"]) > DISCOVER_EVERY):
+                try:
+                    discover_clan_members()
+                except Exception as ex:  # keep the worker alive; try again tomorrow
+                    with db_lock, db() as c:
+                        c.execute("INSERT OR REPLACE INTO meta VALUES('tournament_discover',?)", (("error: " + str(ex))[:200],))
+                        c.execute("INSERT OR REPLACE INTO meta VALUES('last_discover',?)", (str(int(time.time())),))
+            poll_batch()
+            with db_lock, db() as c:
+                c.execute("INSERT OR REPLACE INTO meta VALUES('last_cycle',?)", (str(int(time.time())),))
         except Exception as ex:  # never let the worker die
-            meta_set("last_error", str(ex)[:200])
+            with db_lock, db() as c:
+                c.execute("INSERT OR REPLACE INTO meta VALUES('last_error',?)", (str(ex)[:200],))
         time.sleep(POLL_EVERY)
 
 # ---------- HTTP ----------
@@ -888,8 +482,7 @@ def rating():
     with db_lock, db() as c:
         rows = c.execute("""SELECT p.aid, p.nick, r.battles, r.wn8, r.avg_dmg, r.updated, r.wins
                             FROM players p JOIN results r ON r.aid = p.aid AND r.period = ?
-                            WHERE r.battles >= ? AND """ + NOT_BANNED_SQL + """ AND """ + RATED_SQL + """""",
-                         (per["key"], MIN_BATTLES) + RATED_ARGS).fetchall()
+                            WHERE r.battles >= ?""", (per["key"], MIN_BATTLES)).fetchall()
         last = c.execute("SELECT v FROM meta WHERE k='last_cycle'").fetchone()
     key = (lambda r: (r["avg_dmg"], r["battles"])) if mode == "dmg" else (lambda r: (r["wn8"], r["battles"]))
     rows = sorted(rows, key=key, reverse=True)[:limit]
@@ -897,8 +490,6 @@ def rating():
         mode=mode, period=per["key"],
         period_start=per["start"].isoformat(), period_end=per["end"].isoformat(),
         last_cycle=int(last["v"]) if last else None,
-        data_age=(int(time.time()) - min(r["updated"] for r in rows)) if rows else None,
-        stats=get_stats(),
         players=[{"nick": r["nick"], "account_id": r["aid"], "battles": int(r["battles"]),
                   "wn8": round(r["wn8"]), "avg_dmg": round(r["avg_dmg"]),
                   "winrate": round(100.0 * r["wins"] / r["battles"], 2) if r["battles"] else 0.0,
@@ -973,8 +564,7 @@ function render(){
   document.getElementById("rows").innerHTML=rest.map((p,i)=>
     '<tr><td>'+(i+4)+'</td><td class="nick">'+esc(p.nick)+'</td><td>'+p.battles+'</td><td>'+p.winrate+'%</td><td>'+val(p)+'</td></tr>').join("");
   const m=store.meta;
-  if(m){const st=m.stats||{};const age=m.data_age==null?"":" · данные не старше "+Math.max(1,Math.ceil(m.data_age/60))+" мин";
-    document.getElementById("meta").textContent="неделя с "+new Date(m.period_start).toLocaleDateString("ru-RU")+" 13:00 · найдено игроков: "+fmt(st.found||0)+" · в рейтинге: "+fmt(st.in_rating||0)+age}
+  if(m){document.getElementById("meta").textContent="неделя с "+new Date(m.period_start).toLocaleDateString("ru-RU")+" 13:00 · обновлено "+new Date(m.last_cycle*1000).toLocaleTimeString("ru-RU")}
 }
 async function load(){
   try{
@@ -1013,7 +603,6 @@ def init_users():
         c.executescript("""
         CREATE TABLE IF NOT EXISTS users (aid INTEGER, iid TEXT, nick TEXT, first_seen INTEGER,
             last_seen INTEGER, hits INTEGER DEFAULT 1, PRIMARY KEY(aid, iid));
-        CREATE TABLE IF NOT EXISTS excluded (aid INTEGER PRIMARY KEY, reason TEXT, ts INTEGER);
         CREATE TABLE IF NOT EXISTS bans (kind TEXT, val TEXT, reason TEXT, ts INTEGER, src TEXT,
             PRIMARY KEY(kind, val));
         """)
@@ -1075,9 +664,8 @@ def admin_users():
                             banned=True, reason=b["reason"]))
     return jsonify(count=len(out), banned=sum(1 for o in out if o["banned"]), users=out)
 
-@app.post("/admin/api/exclude")
-def admin_exclude():
-    """Keep a player out of the rating (he is still counted). Body: {aid, excluded: true|false, reason}."""
+@app.post("/admin/api/ban")
+def admin_ban():
     if not _admin_ok():
         return jsonify(error="unauthorized"), 401
     d = request.get_json(silent=True) or {}
@@ -1085,71 +673,6 @@ def admin_exclude():
         aid = int(d.get("aid"))
     except (TypeError, ValueError):
         return jsonify(error="bad aid"), 400
-    now = int(time.time())
-    with db_lock, db() as c:
-        if d.get("excluded", True):
-            c.execute("INSERT OR REPLACE INTO excluded(aid,reason,ts) VALUES(?,?,?)", (aid, str(d.get("reason", ""))[:200], now))
-        else:
-            c.execute("DELETE FROM excluded WHERE aid=?", (aid,))
-    return jsonify(ok=True, aid=aid, excluded=bool(d.get("excluded", True)))
-
-
-@app.get("/admin/api/excluded")
-def admin_excluded_list():
-    if not _admin_ok():
-        return jsonify(error="unauthorized"), 401
-    with db_lock, db() as c:
-        rows = c.execute("SELECT e.aid, p.nick, e.reason, e.ts FROM excluded e LEFT JOIN players p ON p.aid=e.aid ORDER BY e.ts DESC").fetchall()
-    return jsonify(count=len(rows), excluded=[dict(r) for r in rows])
-
-def _aid_from_body(d):
-    """Account id from {"aid": ...} or {"nick": ...}. A nick is looked up in our player list first."""
-    if d.get("aid") not in (None, ""):
-        try:
-            return int(d.get("aid"))
-        except (TypeError, ValueError):
-            return None
-    nick = str(d.get("nick", "")).strip()
-    if not nick:
-        return None
-    with db_lock, db() as c:
-        r = c.execute("SELECT aid FROM players WHERE LOWER(nick)=LOWER(?)", (nick,)).fetchone()
-        if r:
-            return int(r["aid"])
-        r = c.execute("SELECT aid FROM users WHERE LOWER(nick)=LOWER(?)", (nick,)).fetchone()
-        if r:
-            return int(r["aid"])
-    try:
-        data = wg("account/list/", {"search": nick, "type": "exact"}) or []
-    except ApiError:
-        return None
-    for row in data if isinstance(data, list) else []:
-        if str(row.get("nickname", "")).lower() == nick.lower():
-            return int(row["account_id"])
-    return None
-
-@app.get("/api/access")
-def access_check():
-    """Used by the mod at start: is this account allowed to use the session plate and the rating?
-    Answers allowed=false for a banned account. Read-only, no secrets."""
-    try:
-        aid = int(request.args.get("aid", 0))
-    except ValueError:
-        return jsonify(allowed=True)
-    with db_lock, db() as c:
-        ban = c.execute("SELECT reason FROM bans WHERE kind='aid' AND val=?", (str(aid),)).fetchone()
-    if ban:
-        return jsonify(allowed=False, reason=ban["reason"] or "доступ закрыт")
-    return jsonify(allowed=True)
-
-@app.post("/admin/api/ban")
-def admin_ban():
-    if not _admin_ok():
-        return jsonify(error="unauthorized"), 401
-    d = request.get_json(silent=True) or {}
-    aid = _aid_from_body(d)
-    if aid is None:
-        return jsonify(error="give aid or nick (nick must be a known player)"), 400
     reason = str(d.get("reason", ""))[:200]
     now = int(time.time())
     with db_lock, db() as c:
@@ -1181,7 +704,7 @@ table{width:100%;border-collapse:collapse;margin-top:10px}td,th{padding:6px 8px;
 tr.b td{background:#3a1614}.m{color:#8d9199;font-size:12px}#bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 </style></head><body>
 <div id="bar"><input id="tok" type="password" placeholder="Admin password"><button id="go">Login</button>
-<input id="q" placeholder="Search nick / ID" style="display:none"><input id="mid" placeholder="Ban by nick or ID" style="display:none;width:150px">
+<input id="q" placeholder="Search nick / ID" style="display:none"><input id="mid" placeholder="Ban by ID" style="display:none;width:130px">
 <button id="mb" class="r" style="display:none">Ban</button><span id="info" class="m"></span></div>
 <table id="t"></table>
 <script>
@@ -1202,36 +725,12 @@ function draw(){var q=document.getElementById("q").value.toLowerCase(),t=documen
   td.appendChild(b);tr.appendChild(td);t.appendChild(tr)})}
 document.getElementById("go").onclick=function(){T=document.getElementById("tok").value;load()};
 document.getElementById("q").oninput=draw;
-document.getElementById("mb").onclick=function(){var v=document.getElementById("mid").value.trim();if(!v)return;var body=/^\d+$/.test(v)?{aid:+v,reason:"manual"}:{nick:v,reason:"manual"};api("/admin/api/ban",body).then(function(r){if(r&&r.error){alert(r.error);return}document.getElementById("mid").value="";load()})};
+document.getElementById("mb").onclick=function(){var v=document.getElementById("mid").value.trim();if(!/^\d+$/.test(v))return;api("/admin/api/ban",{aid:+v,reason:"manual"}).then(function(){document.getElementById("mid").value="";load()})};
 if(T)load();
 </script></body></html>"""
 
-# ---------- clans: tag, status and the reason it passed or not ----------
-def clan_status(r):
-    """Human-readable result for one clan (from the clans table)."""
-    if r["admitted"]:
-        return "принят"
-    if not r["scanned"]:
-        return "ещё не оценён"
-    if (r["active"] or 0) < 3:
-        return "меньше 3 прошедших игроков"
-    if (r["wr"] or 0) < CLAN_WINRATE:
-        return "винрейт ниже %d%%" % CLAN_WINRATE
-    if (r["score"] or 0) <= 0:
-        return "оценка 0"
-    return "ожидает приёма"
-
-
-
 @app.get("/api/health")
 def health():
-    db_lock.bypass(True)          # read-only: do not wait for the poller
-    try:
-        return _health()
-    finally:
-        db_lock.bypass(False)
-
-def _health():
     with db_lock, db() as c:
         n = c.execute("SELECT COUNT(*) FROM players").fetchone()[0]
         p = c.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
@@ -1240,8 +739,7 @@ def _health():
         cyc = c.execute("SELECT v FROM meta WHERE k='last_cycle'").fetchone()
         err = c.execute("SELECT v FROM meta WHERE k='last_error'").fetchone()
         last_disc = c.execute("SELECT v FROM meta WHERE k='last_discover'").fetchone()
-    return jsonify(ok=True, stats=get_stats(), scan_error=meta_get("scan_error"), poll_error=meta_get("poll_error"),
-                   backlog=int(meta_get("backlog") or 0), players=n, unresolved=p, period=period_info()["key"],
+    return jsonify(ok=True, players=n, unresolved=p, period=period_info()["key"],
                    discover=(disc["v"] if disc else None),
                    last_cycle=(int(cyc["v"]) if cyc else None),
                    last_discover=(int(last_disc["v"]) if last_disc else None),
