@@ -228,8 +228,17 @@ def poll_batch():
                 v = vals(t)
                 bs = base.get(t["tank_id"])
                 b0 = dict(b=bs["b"], w=bs["w"], d=bs["d"], f=bs["f"], s=bs["s"], c=bs["c"]) if bs else dict(b=0, w=0, d=0, f=0, s=0, c=0)
+                if bs is None:
+                    # tank not seen before this week: its lifetime totals are NOT this week's stats.
+                    # store it as the baseline now and count from here on.
+                    c.execute("INSERT OR REPLACE INTO baseline VALUES(?,?,?,?,?,?,?,?,?)",
+                              (per, aid, t["tank_id"], v["b"], v["w"], v["d"], v["f"], v["s"], v["c"]))
+                    continue
                 dl = {k: v[k] - b0[k] for k in v}
                 if dl["b"] <= 0 or min(dl.values()) < 0:
+                    continue
+                # sanity: a single tank's average damage per battle can not be this high; skip the bad sample
+                if dl["d"] / dl["b"] > MAX_AVG_DMG:
                     continue
                 tot += dl["b"]; dsum += dl["d"]; wsum += dl["w"]
                 e = EXP.get(str(t["tank_id"]))
@@ -297,7 +306,8 @@ PLAYERS_FILE = os.environ.get("PLAYERS_FILE", os.path.join(HERE, "players.txt"))
 DISCOVERY = os.environ.get("DISCOVERY", "0") == "1"
 NICKS_SYNC = os.environ.get("NICKS_SYNC", "1") == "1"   # resolve the nicks in nicks.txt to account ids
 ROUND_MINUTES = int(os.environ.get("ROUND_MINUTES", "5"))
-MIN_BATTLES = int(os.environ.get("MIN_BATTLES", "10"))   # players need at least this many battles in the week to be listed  # one full poll round takes about this long   # off: work only with the fixed player list
+MIN_BATTLES = int(os.environ.get("MIN_BATTLES", "10"))
+MAX_AVG_DMG = int(os.environ.get("MAX_AVG_DMG", "15000"))   # per-tank average damage above this is treated as bad data   # players need at least this many battles in the week to be listed  # one full poll round takes about this long   # off: work only with the fixed player list
 RENAME_EVERY = int(os.environ.get("RENAME_EVERY", "3600"))
 
 ANCHORS_FILE = os.environ.get("ANCHORS_FILE", os.path.join(HERE, "anchors.txt"))
@@ -529,7 +539,7 @@ td.nick{text-align:left;max-width:0;overflow:hidden;text-overflow:ellipsis;white
 <body>
 <header>
   <h1>AURA FARMING</h1>
-  <div class="tabs"><button id="bw" class="on">WN8</button><button id="bd">УРОН</button></div>
+  <div class="tabs"><button id="bd" class="on">УРОН</button></div>
   <div class="meta" id="meta">загрузка…</div>
 </header>
 <main>
@@ -541,14 +551,13 @@ td.nick{text-align:left;max-width:0;overflow:hidden;text-overflow:ellipsis;white
 <script>
 const MEDAL_IMG=__BADGES__;
 const MEDAL=["#f2c14e","#cfd6de","#cd7f4a"];
-let mode="wn8", store={wn8:null,dmg:null,meta:null};
+let mode="dmg", store={wn8:null,dmg:null,meta:null};
 const fmt=n=>Math.round(n).toLocaleString("ru-RU").replace(/,/g," ");
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 function val(p){return mode==="dmg"?fmt(p.avg_dmg):(function(v){var n=Math.round(v);return '<span class="wn'+(n>=4600?' hi':'')+'">'+fmt(n)+'</span>'})(p.wn8)}
 function render(){
   const list=store[mode];
-  document.getElementById("bw").classList.toggle("on",mode==="wn8");
-  document.getElementById("bd").classList.toggle("on",mode==="dmg");
+    document.getElementById("bd").classList.toggle("on",mode==="dmg");
   document.getElementById("vh").textContent=mode==="dmg"?"Ср. урон":"WN8";
   if(!list){return}
   const top=list.slice(0,100), t3=top.slice(0,3), rest=top.slice(3);
@@ -568,15 +577,12 @@ function render(){
 }
 async function load(){
   try{
-    const [a,b]=await Promise.all([
-      fetch("/api/rating?mode=wn8&limit=100",{cache:"no-store"}).then(r=>r.json()),
-      fetch("/api/rating?mode=dmg&limit=100",{cache:"no-store"}).then(r=>r.json())]);
-    store.wn8=a.players; store.dmg=b.players; store.meta=a;
+    const a=await fetch("/api/rating?mode=dmg&limit=100",{cache:"no-store"}).then(r=>r.json());
+    store.dmg=a.players; store.meta=a;
     document.getElementById("err").textContent="";
     render();
   }catch(e){document.getElementById("err").textContent="Нет связи с сервером, показаны последние данные"}
 }
-document.getElementById("bw").onclick=function(){mode="wn8";render()};
 document.getElementById("bd").onclick=function(){mode="dmg";render()};
 load(); setInterval(load,60000);
 </script></body></html>"""
