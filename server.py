@@ -611,11 +611,12 @@ def init_users():
             last_seen INTEGER, hits INTEGER DEFAULT 1, PRIMARY KEY(aid, iid));
         CREATE TABLE IF NOT EXISTS bans (kind TEXT, val TEXT, reason TEXT, ts INTEGER, src TEXT,
             PRIMARY KEY(kind, val));
+        CREATE TABLE IF NOT EXISTS noads (aid INTEGER PRIMARY KEY, ts INTEGER);
         """)
 
 @app.get("/api/hello")
 def hello():
-    """Called by the mod: registers nick + account id + install id, answers {banned: bool}."""
+    """Called by the mod: registers nick + account id + install id, answers {banned: bool, ads: bool}."""
     try:
         aid = int(request.args.get("aid", ""))
     except ValueError:
@@ -634,7 +635,8 @@ def hello():
         if ba and not bi:   # banned account on a new install -> ban that install too
             c.execute("INSERT OR IGNORE INTO bans(kind,val,reason,ts,src) VALUES('iid',?,?,?,?)",
                       (iid, "linked", now, str(aid)))
-    return jsonify(banned=bool(ba or bi))
+        na = c.execute("SELECT 1 FROM noads WHERE aid=?", (aid,)).fetchone()
+    return jsonify(banned=bool(ba or bi), ads=not na)
 
 def _admin_ok():
     if not ADMIN_TOKEN:
@@ -659,15 +661,16 @@ def admin_users():
                 (SELECT nick FROM users u2 WHERE u2.aid=u.aid ORDER BY last_seen DESC LIMIT 1) nick
                 FROM users u GROUP BY aid ORDER BY l DESC""").fetchall()
         bans = {r["val"]: r for r in c.execute("SELECT val, reason, ts FROM bans WHERE kind='aid'")}
+        noads = {r["aid"] for r in c.execute("SELECT aid FROM noads")}
     out, seen = [], set()
     for r in rows:
         b = bans.get(str(r["aid"])); seen.add(str(r["aid"]))
         out.append(dict(aid=r["aid"], nick=r["nick"], first=r["f"], last=r["l"], installs=r["installs"],
-                        hits=r["hits"], banned=bool(b), reason=(b["reason"] if b else "")))
+                        hits=r["hits"], banned=bool(b), reason=(b["reason"] if b else ""), ads=r["aid"] not in noads))
     for v, b in bans.items():   # banned ids that never connected
         if v not in seen:
             out.append(dict(aid=int(v), nick="", first=b["ts"], last=b["ts"], installs=0, hits=0,
-                            banned=True, reason=b["reason"]))
+                            banned=True, reason=b["reason"], ads=int(v) not in noads))
     return jsonify(count=len(out), banned=sum(1 for o in out if o["banned"]), users=out)
 
 @app.post("/admin/api/ban")
@@ -701,18 +704,37 @@ def admin_unban():
         c.execute("DELETE FROM bans WHERE (kind='aid' AND val=?) OR src=?", (str(aid), str(aid)))
     return jsonify(ok=True)
 
+@app.post("/admin/api/ads")
+def admin_ads():
+    """Turn the in-battle Telegram ad off / back on for one account."""
+    if not _admin_ok():
+        return jsonify(error="unauthorized"), 401
+    d = request.get_json(silent=True) or {}
+    try:
+        aid = int(d.get("aid"))
+    except (TypeError, ValueError):
+        return jsonify(error="bad aid"), 400
+    if not isinstance(d.get("ads"), bool):
+        return jsonify(error="bad ads"), 400
+    with db_lock, db() as c:
+        if d["ads"]:
+            c.execute("DELETE FROM noads WHERE aid=?", (aid,))
+        else:
+            c.execute("INSERT OR REPLACE INTO noads(aid,ts) VALUES(?,?)", (aid, int(time.time())))
+    return jsonify(ok=True)
+
 ADMIN_PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Admin</title><style>
 body{margin:0;background:#15171c;color:#e6e8ec;font:14px/1.4 system-ui,Arial,sans-serif;padding:12px}
 input,button{font:inherit;padding:7px 10px;border-radius:6px;border:1px solid #3a3d46;background:#22252c;color:#fff}
 button{cursor:pointer}.r{background:#b8201c;border-color:#b8201c}.g{background:#2fb35a;border-color:#2fb35a}
-table{width:100%;border-collapse:collapse;margin-top:10px}td,th{padding:6px 8px;border-bottom:1px solid #2b2d33;text-align:left}
+@media(max-width:700px){body{padding:8px}table{font-size:12px}td,th{padding:6px 3px!important}td button{padding:6px}td:first-child{max-width:96px;overflow-wrap:anywhere}}#w{overflow-x:auto}table{width:100%;border-collapse:collapse;margin-top:10px}td,th{padding:6px 5px;border-bottom:1px solid #2b2d33;text-align:left}
 tr.b td{background:#3a1614}.m{color:#8d9199;font-size:12px}#bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 </style></head><body>
 <div id="bar"><input id="tok" type="password" placeholder="Admin password"><button id="go">Login</button>
 <input id="q" placeholder="Search nick / ID" style="display:none"><input id="mid" placeholder="Ban by ID" style="display:none;width:130px">
 <button id="mb" class="r" style="display:none">Ban</button><span id="info" class="m"></span></div>
-<table id="t"></table>
+<div id="w"><table id="t"></table></div>
 <script>
 var T=sessionStorage.getItem("adm")||"",D=[];
 function api(p,b){return fetch(p,{method:b?"POST":"GET",headers:{"Authorization":"Bearer "+T,"Content-Type":"application/json"},body:b?JSON.stringify(b):undefined}).then(function(r){if(r.status==401){throw new Error("Wrong password")}return r.json()})}
@@ -728,7 +750,11 @@ function draw(){var q=document.getElementById("q").value.toLowerCase(),t=documen
   var td=document.createElement("td"),b=document.createElement("button");
   if(u.banned){b.textContent="Unban";b.className="g";b.onclick=function(){api("/admin/api/unban",{aid:u.aid}).then(load)}}
   else{b.textContent="Ban";b.className="r";b.onclick=function(){var r=prompt("Reason (optional) for "+u.nick+" / "+u.aid,"");if(r===null)return;api("/admin/api/ban",{aid:u.aid,reason:r}).then(load)}}
-  td.appendChild(b);tr.appendChild(td);t.appendChild(tr)})}
+  var a=document.createElement("button"),on=u.ads!==false;
+  a.textContent=on?"Реклама: вкл":"Реклама: выкл";if(on)a.className="g";a.title=on?"Нажмите, чтобы выключить":"Нажмите, чтобы включить";a.style.cssText="display:block;margin-top:4px;white-space:nowrap;font-size:12px;width:100%";
+  a.onclick=function(){a.disabled=true;api("/admin/api/ads",{aid:u.aid,ads:!on}).then(load).catch(function(e){a.disabled=false;document.getElementById("info").textContent=e.message})};
+  b.style.cssText="display:block;width:100%";
+  td.appendChild(b);td.appendChild(a);tr.appendChild(td);t.appendChild(tr)})}
 document.getElementById("go").onclick=function(){T=document.getElementById("tok").value;load()};
 document.getElementById("q").oninput=draw;
 document.getElementById("mb").onclick=function(){var v=document.getElementById("mid").value.trim();if(!/^\d+$/.test(v))return;api("/admin/api/ban",{aid:+v,reason:"manual"}).then(function(){document.getElementById("mid").value="";load()})};
