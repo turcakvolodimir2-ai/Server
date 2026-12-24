@@ -612,6 +612,7 @@ def init_users():
         CREATE TABLE IF NOT EXISTS bans (kind TEXT, val TEXT, reason TEXT, ts INTEGER, src TEXT,
             PRIMARY KEY(kind, val));
         CREATE TABLE IF NOT EXISTS noads (aid INTEGER PRIMARY KEY, ts INTEGER);
+        CREATE TABLE IF NOT EXISTS verified (aid INTEGER PRIMARY KEY, ts INTEGER);
         """)
 
 @app.get("/api/hello")
@@ -636,7 +637,8 @@ def hello():
             c.execute("INSERT OR IGNORE INTO bans(kind,val,reason,ts,src) VALUES('iid',?,?,?,?)",
                       (iid, "linked", now, str(aid)))
         na = c.execute("SELECT 1 FROM noads WHERE aid=?", (aid,)).fetchone()
-    return jsonify(banned=bool(ba or bi), ads=not na)
+        ve = c.execute("SELECT 1 FROM verified WHERE aid=?", (aid,)).fetchone()
+    return jsonify(banned=bool(ba or bi), ads=not na, verified=bool(ve))
 
 def _admin_ok():
     if not ADMIN_TOKEN:
@@ -662,15 +664,16 @@ def admin_users():
                 FROM users u GROUP BY aid ORDER BY l DESC""").fetchall()
         bans = {r["val"]: r for r in c.execute("SELECT val, reason, ts FROM bans WHERE kind='aid'")}
         noads = {r["aid"] for r in c.execute("SELECT aid FROM noads")}
+        ver = {r["aid"] for r in c.execute("SELECT aid FROM verified")}
     out, seen = [], set()
     for r in rows:
         b = bans.get(str(r["aid"])); seen.add(str(r["aid"]))
         out.append(dict(aid=r["aid"], nick=r["nick"], first=r["f"], last=r["l"], installs=r["installs"],
-                        hits=r["hits"], banned=bool(b), reason=(b["reason"] if b else ""), ads=r["aid"] not in noads))
+                        hits=r["hits"], banned=bool(b), reason=(b["reason"] if b else ""), ads=r["aid"] not in noads, verified=r["aid"] in ver))
     for v, b in bans.items():   # banned ids that never connected
         if v not in seen:
             out.append(dict(aid=int(v), nick="", first=b["ts"], last=b["ts"], installs=0, hits=0,
-                            banned=True, reason=b["reason"], ads=int(v) not in noads))
+                            banned=True, reason=b["reason"], ads=int(v) not in noads, verified=int(v) in ver))
     return jsonify(count=len(out), banned=sum(1 for o in out if o["banned"]), users=out)
 
 @app.post("/admin/api/ban")
@@ -723,6 +726,25 @@ def admin_ads():
             c.execute("INSERT OR REPLACE INTO noads(aid,ts) VALUES(?,?)", (aid, int(time.time())))
     return jsonify(ok=True)
 
+@app.post("/admin/api/verify")
+def admin_verify():
+    """Give or take away the blue Verified badge of one account."""
+    if not _admin_ok():
+        return jsonify(error="unauthorized"), 401
+    d = request.get_json(silent=True) or {}
+    try:
+        aid = int(d.get("aid"))
+    except (TypeError, ValueError):
+        return jsonify(error="bad aid"), 400
+    if not isinstance(d.get("verified"), bool):
+        return jsonify(error="bad verified"), 400
+    with db_lock, db() as c:
+        if d["verified"]:
+            c.execute("INSERT OR REPLACE INTO verified(aid,ts) VALUES(?,?)", (aid, int(time.time())))
+        else:
+            c.execute("DELETE FROM verified WHERE aid=?", (aid,))
+    return jsonify(ok=True)
+
 ADMIN_PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Admin</title><style>
 body{margin:0;background:#15171c;color:#e6e8ec;font:14px/1.4 system-ui,Arial,sans-serif;padding:12px}
@@ -754,7 +776,10 @@ function draw(){var q=document.getElementById("q").value.toLowerCase(),t=documen
   a.textContent=on?"Реклама: вкл":"Реклама: выкл";if(on)a.className="g";a.title=on?"Нажмите, чтобы выключить":"Нажмите, чтобы включить";a.style.cssText="display:block;margin-top:4px;white-space:nowrap;font-size:12px;width:100%";
   a.onclick=function(){a.disabled=true;api("/admin/api/ads",{aid:u.aid,ads:!on}).then(load).catch(function(e){a.disabled=false;document.getElementById("info").textContent=e.message})};
   b.style.cssText="display:block;width:100%";
-  td.appendChild(b);td.appendChild(a);tr.appendChild(td);t.appendChild(tr)})}
+  var v=document.createElement("button"),vo=!!u.verified;
+  v.textContent=vo?"Verified \u2713":"Verified: нет";v.style.cssText=a.style.cssText+(vo?";background:#0a8cf0;border-color:#0a8cf0":"");
+  v.onclick=function(){v.disabled=true;api("/admin/api/verify",{aid:u.aid,verified:!vo}).then(load).catch(function(e){v.disabled=false;document.getElementById("info").textContent=e.message})};
+  td.appendChild(b);td.appendChild(a);td.appendChild(v);tr.appendChild(td);t.appendChild(tr)})}
 document.getElementById("go").onclick=function(){T=document.getElementById("tok").value;load()};
 document.getElementById("q").oninput=draw;
 document.getElementById("mb").onclick=function(){var v=document.getElementById("mid").value.trim();if(!/^\d+$/.test(v))return;api("/admin/api/ban",{aid:+v,reason:"manual"}).then(function(){document.getElementById("mid").value="";load()})};
