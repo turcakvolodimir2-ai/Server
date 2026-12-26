@@ -14,9 +14,10 @@ Config (environment variables):
   POLL_EVERY       seconds between cycles (default 60)
   REQ_DELAY        seconds between API calls (default 0.25)
   RATE_PER_MIN     requests per minute per client IP (default 120)
-  ADMIN_TOKEN      password for /admin (user list, ban/unban); admin is disabled if empty
+  ADMIN_TOKEN      password for /admin (user list, ban/unban, updates); admin is disabled if empty
+  UPD_DIR          where uploaded updates are kept (default: folder "updates" next to DB_FILE)
 """
-import hmac, json, os, re, sqlite3, threading, time, datetime as dt
+import base64, hashlib, hmac, json, os, re, sqlite3, threading, time, datetime as dt
 from collections import defaultdict, deque
 from zoneinfo import ZoneInfo
 import requests
@@ -659,22 +660,27 @@ def admin_users():
     if not _admin_ok():
         return jsonify(error="unauthorized"), 401
     with db_lock, db() as c:
-        rows = c.execute("""SELECT aid, MIN(first_seen) f, MAX(last_seen) l, COUNT(*) installs, SUM(hits) hits,
+        rows = c.execute("""SELECT aid, MIN(first_seen) f, MAX(last_seen) l, SUM(iid NOT LIKE 'old%') installs, SUM(hits) hits,
                 (SELECT nick FROM users u2 WHERE u2.aid=u.aid ORDER BY last_seen DESC LIMIT 1) nick
                 FROM users u GROUP BY aid ORDER BY l DESC""").fetchall()
         bans = {r["val"]: r for r in c.execute("SELECT val, reason, ts FROM bans WHERE kind='aid'")}
         noads = {r["aid"] for r in c.execute("SELECT aid FROM noads")}
         ver = {r["aid"] for r in c.execute("SELECT aid FROM verified")}
+        dev = {}   # newest PC and newest phone of every player
+        for r in c.execute("SELECT aid, os, ver, code, base, st, stc, last_seen FROM users WHERE os IS NOT NULL ORDER BY last_seen DESC"):
+            dev.setdefault(r["aid"], {}).setdefault(r["os"], dict(os=r["os"], ver=r["ver"], code=r["code"] or 0, base=r["base"] or 0, st=r["st"] or "", stc=r["stc"] or 0, last=r["last_seen"]))
+        upds = _upd_list(c)
     out, seen = [], set()
     for r in rows:
         b = bans.get(str(r["aid"])); seen.add(str(r["aid"]))
         out.append(dict(aid=r["aid"], nick=r["nick"], first=r["f"], last=r["l"], installs=r["installs"],
-                        hits=r["hits"], banned=bool(b), reason=(b["reason"] if b else ""), ads=r["aid"] not in noads, verified=r["aid"] in ver))
+                        hits=r["hits"], banned=bool(b), reason=(b["reason"] if b else ""), ads=r["aid"] not in noads, verified=r["aid"] in ver,
+                        dev=sorted(dev.get(r["aid"], {}).values(), key=lambda x: x["os"], reverse=True)))
     for v, b in bans.items():   # banned ids that never connected
         if v not in seen:
             out.append(dict(aid=int(v), nick="", first=b["ts"], last=b["ts"], installs=0, hits=0,
                             banned=True, reason=b["reason"], ads=int(v) not in noads, verified=int(v) in ver))
-    return jsonify(count=len(out), banned=sum(1 for o in out if o["banned"]), users=out)
+    return jsonify(count=len(out), banned=sum(1 for o in out if o["banned"]), users=out, updates=upds)
 
 @app.post("/admin/api/ban")
 def admin_ban():
@@ -745,45 +751,426 @@ def admin_verify():
             c.execute("DELETE FROM verified WHERE aid=?", (aid,))
     return jsonify(ok=True)
 
-ADMIN_PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+# ---------- updates of the mod: the owner uploads a signed file and chooses who gets it ----------
+UPD_DIR = os.environ.get("UPD_DIR", os.path.join(os.path.dirname(os.path.abspath(DB_FILE)), "updates"))
+UPD_PART = 512 * 1024                                              # the mod downloads in pieces of this size
+UPD_MAX = int(os.environ.get("UPD_MAX", str(60 * 1024 * 1024)))   # largest file that can be uploaded
+UPD_LINKS = ("t.me", "github.com", "drive.google.com", "disk.yandex.ru", "yadi.sk", "mega.nz", "mediafire.com", "www.mediafire.com")
+UPD_OS = ("pc", "apk")
+# public half of the owner's key: files signed with any other key are refused here and in the mod itself
+UPD_N = int("b17508ed9d3afcbc7b4e21a02cd1b9bde061304b8b128ccfa568a0a66af72ce5ed09d53405aac90edcbabacd911a2b81c846e1125a770ea1926fd9cefead134d3127b6c5653c5dfdf8e01ff18d086a90be05c5ca8a83a84666d4336bc660c86cb50e60386bbfc29b8d0da9fe87d37a58c662c733f5622161b498ffcd7caec61a71b090ffd23e2e3d0226da83c7ae52a0c3899f1b8816a653331c6c7148e2f24a6adc0f690eaceb4690604062ef51604fcdcc00631fe3f40a21f520c514d7a256d7487afaa8aebb6e74c5477ba918de3e7b510c82e2cfcf2fe17ba53c97529c1ad389baa8d15c819df88be489738ea9ca1c392fb1d964f544017e0a6759a40af3", 16)
+UPD_E = 65537
+
+def init_updates():
+    os.makedirs(UPD_DIR, exist_ok=True)
+    with db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS updates (id INTEGER PRIMARY KEY, os TEXT, kind TEXT, ver TEXT, code INTEGER,
+            head BLOB, sig BLOB, off INTEGER, size INTEGER, lo INTEGER, hi INTEGER, url TEXT, note TEXT, ts INTEGER,
+            everyone INTEGER DEFAULT 0, UNIQUE(os, kind));
+        CREATE TABLE IF NOT EXISTS upd_to (id INTEGER, aid INTEGER, yes INTEGER, PRIMARY KEY(id, aid));
+        """)
+        cols = [r["name"] for r in c.execute("PRAGMA table_info(users)")]
+        for name, kind in (("os", "TEXT"), ("ver", "TEXT"), ("code", "INTEGER"), ("base", "INTEGER"), ("st", "TEXT"), ("stc", "INTEGER"), ("sts", "INTEGER")):
+            if name not in cols:
+                c.execute(f"ALTER TABLE users ADD COLUMN {name} {kind}")
+        c.execute("INSERT OR IGNORE INTO meta VALUES('born', ?)", (str(int(time.time() * 1000)),))   # new number = the server lost its data
+    for n in os.listdir(UPD_DIR):   # leftovers of interrupted uploads
+        if n.startswith("tmp-"):
+            try: os.remove(os.path.join(UPD_DIR, n))
+            except OSError: pass
+
+def upd_code(kind_os, ver):
+    """'1.22.1' -> 12201 for the PC, '28.1' -> 2801 for the phone."""
+    m = re.fullmatch(r"v?(\d{1,3})(?:\.(\d{1,2}))?(?:\.(\d{1,2}))?", str(ver or "").strip())
+    if not m:
+        return 0
+    a, b, d = (int(x or 0) for x in m.groups())
+    return a * 10000 + b * 100 + d if kind_os == "pc" else a * 100 + b
+
+def _rsa_ok(data, sig):
+    k = (UPD_N.bit_length() + 7) // 8
+    if len(sig) != k:
+        return False
+    m = pow(int.from_bytes(sig, "big"), UPD_E, UPD_N).to_bytes(k, "big")
+    t = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(data).digest()
+    return hmac.compare_digest(m, b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t)
+
+def upd_open(path):
+    """Reads and checks an update file: who signed it and whether it arrived in full."""
+    with open(path, "rb") as f:
+        if f.read(4) != b"BSU1":
+            raise ValueError("это не файл обновления мода")
+        head = f.read(int.from_bytes(f.read(2), "little"))
+        sig = f.read(int.from_bytes(f.read(2), "little"))
+        off = f.tell()
+        if not _rsa_ok(b"BSU1" + head, sig):
+            raise ValueError("файл подписан чужим ключом или испорчен")
+        d = json.loads(head)
+        sha, size = hashlib.sha256(), 0
+        for b in iter(lambda: f.read(1 << 20), b""):
+            sha.update(b); size += len(b)
+        if size != d["size"] or sha.hexdigest() != d["sha"]:
+            raise ValueError("файл загрузился не полностью")
+        if d["os"] not in UPD_OS or d["code"] != upd_code(d["os"], d["v"]):
+            raise ValueError("в файле странная версия")
+    return d, head, sig, off
+
+def upd_file(u):
+    return os.path.join(UPD_DIR, f"{int(u['id'])}.bsu")
+
+def upd_for(c, aid, osn, code, base):
+    """What this player should get: the owner's choice for the player first, then the choice for everybody."""
+    out = {}
+    for u in c.execute("SELECT * FROM updates WHERE os=? AND code>?", (osn, code)).fetchall():
+        own = c.execute("SELECT yes FROM upd_to WHERE id=? AND aid=?", (u["id"], aid)).fetchone()
+        if not (own["yes"] if own else u["everyone"]):
+            continue
+        if u["kind"] == "link":
+            out["link"] = dict(id=u["id"], v=u["ver"], url=u["url"])
+        elif u["lo"] <= base <= u["hi"] and os.path.exists(upd_file(u)):
+            out["file"] = dict(id=u["id"], head=base64.b64encode(u["head"]).decode(), sig=base64.b64encode(u["sig"]).decode())
+    return out
+
+def _int(name, default=0):
+    try:
+        return int(request.args.get(name, ""))
+    except ValueError:
+        return default
+
+@app.get("/api/update")
+def update_check():
+    """Asked by the mod once a minute: tells its version and how the update goes, answers with what to install."""
+    aid, osn = _int("aid"), request.args.get("os", "")
+    iid = re.sub(r"[^0-9a-zA-Z]", "", request.args.get("iid", ""))[:64]
+    if aid <= 0 or aid > 10**12 or not iid or osn not in UPD_OS:
+        return jsonify(ok=False)
+    ver = re.sub(r"[^0-9.]", "", request.args.get("v", ""))[:12]
+    code, base = upd_code(osn, ver), _int("b")
+    st = re.sub(r"[^0-9a-z:.]", "", request.args.get("s", ""))[:24]
+    nick, now = (request.args.get("nick", "") or "").strip()[:40], int(time.time())
+    with db_lock, db() as c:
+        c.execute("""INSERT INTO users(aid, iid, nick, first_seen, last_seen, hits, os, ver, code, base, st, stc, sts) VALUES(?,?,?,?,?,1,?,?,?,?,?,?,?)
+                     ON CONFLICT(aid, iid) DO UPDATE SET nick=CASE WHEN excluded.nick<>'' THEN excluded.nick ELSE nick END, last_seen=excluded.last_seen,
+                     os=excluded.os, ver=excluded.ver, code=excluded.code, base=excluded.base, st=excluded.st, stc=excluded.stc, sts=excluded.sts""",
+                  (aid, iid, nick, now, now, osn, ver, code, base, st, _int("sc"), now))
+        if c.execute("SELECT 1 FROM bans WHERE (kind='aid' AND val=?) OR (kind='iid' AND val=?)", (str(aid), iid)).fetchone():
+            return jsonify(ok=True)
+        return jsonify(ok=True, **upd_for(c, aid, osn, code, base))
+
+@app.get("/api/update/file")
+def update_file():
+    """One piece of the file. The mod asks for the next piece only outside a battle, so the download can stop at any moment."""
+    off = _int("off", -1)
+    with db_lock, db() as c:
+        u = c.execute("SELECT * FROM updates WHERE id=? AND kind='file'", (_int("id"),)).fetchone()
+    if not u or off < 0 or off >= u["size"] or not os.path.exists(upd_file(u)):
+        return "", 404
+    with open(upd_file(u), "rb") as f:
+        f.seek(u["off"] + off)
+        b = f.read(UPD_PART)
+    return b, 200, {"Content-Type": "application/octet-stream", "Cache-Control": "no-store"}
+
+def _admin_json():
+    """(data, None) or (None, answer with the error)"""
+    if not _admin_ok():
+        return None, (jsonify(error="unauthorized"), 401)
+    return request.get_json(silent=True) or {}, None
+
+def _upd_put(c, osn, kind, ver, code, **k):
+    """One file and one link per platform: a new one replaces the old one, and nobody is chosen for it yet."""
+    for r in c.execute("SELECT id, kind FROM updates WHERE os=? AND kind=?", (osn, kind)).fetchall():
+        _upd_drop(c, r["id"])
+    uid = max(int(time.time() * 1000), (c.execute("SELECT MAX(id) FROM updates").fetchone()[0] or 0) + 1)
+    c.execute("""INSERT INTO updates(id, os, kind, ver, code, head, sig, off, size, lo, hi, url, note, ts, everyone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)""",
+              (uid, osn, kind, ver, code, k.get("head"), k.get("sig"), k.get("off", 0), k.get("size", 0), k.get("lo", 0), k.get("hi", 0), k.get("url", ""), k.get("note", ""), int(time.time())))
+    return uid
+
+def _upd_drop(c, uid):
+    c.execute("DELETE FROM updates WHERE id=?", (uid,))
+    c.execute("DELETE FROM upd_to WHERE id=?", (uid,))
+    try:
+        os.remove(upd_file({"id": uid}))
+    except OSError:
+        pass
+
+@app.post("/admin/api/upd/part")
+def admin_upd_part():
+    """The file comes in pieces: a phone connection can break, and the web server has a time limit for one request."""
+    if not _admin_ok():
+        return jsonify(error="unauthorized"), 401
+    t, off = re.sub(r"[^0-9a-z]", "", request.args.get("t", ""))[:24], _int("off", -1)
+    if not t or off < 0:
+        return jsonify(error="bad piece"), 400
+    path = os.path.join(UPD_DIR, "tmp-" + t)
+    have = os.path.getsize(path) if os.path.exists(path) else 0
+    if off == 0:
+        have = 0
+    if off != have:
+        return jsonify(ok=False, have=have)
+    b = request.get_data(cache=False)
+    if off + len(b) > UPD_MAX:
+        return jsonify(error="файл слишком большой"), 400
+    with open(path, "wb" if off == 0 else "ab") as f:
+        f.write(b)
+    return jsonify(ok=True, have=off + len(b))
+
+@app.post("/admin/api/upd/done")
+def admin_upd_done():
+    d, bad = _admin_json()
+    if bad:
+        return bad
+    path = os.path.join(UPD_DIR, "tmp-" + re.sub(r"[^0-9a-z]", "", str(d.get("t", "")))[:24])
+    if not os.path.isfile(path):
+        return jsonify(error="файл не загружен"), 400
+    try:
+        h, head, sig, off = upd_open(path)
+    except (ValueError, KeyError, TypeError, OSError) as ex:
+        try: os.remove(path)
+        except OSError: pass
+        return jsonify(error=str(ex) if isinstance(ex, ValueError) and not isinstance(ex, json.JSONDecodeError) else "файл не читается"), 400
+    with db_lock, db() as c:
+        uid = _upd_put(c, h["os"], "file", h["v"], h["code"], head=head, sig=sig, off=off, size=h["size"], lo=h["base"][0], hi=h["base"][1], note=str(h.get("note", ""))[:300])
+        os.replace(path, upd_file({"id": uid}))
+    return jsonify(ok=True, id=uid, os=h["os"], ver=h["v"])
+
+@app.post("/admin/api/upd/link")
+def admin_upd_link():
+    """A big update (new APK): the mod only shows a button that opens this page."""
+    d, bad = _admin_json()
+    if bad:
+        return bad
+    osn, ver, url = str(d.get("os", "")), str(d.get("ver", "")).strip().lstrip("vV"), str(d.get("url", "")).strip()
+    code = upd_code(osn, ver)
+    m = re.fullmatch(r"https://([a-z0-9.\-]+)/[^\s\"'<>\\]{1,300}", url)
+    if osn not in UPD_OS or not code:
+        return jsonify(error="версия пишется цифрами, например 29"), 400
+    if not m or m.group(1) not in UPD_LINKS:
+        return jsonify(error="ссылка должна начинаться с https:// и вести на " + ", ".join(UPD_LINKS[:7])), 400
+    with db_lock, db() as c:
+        uid = _upd_put(c, osn, "link", ver, code, url=url)
+    return jsonify(ok=True, id=uid)
+
+@app.post("/admin/api/upd/send")
+def admin_upd_send():
+    """{id, aid: number or "all", yes: bool}: who gets this update and who does not."""
+    d, bad = _admin_json()
+    if bad:
+        return bad
+    if not isinstance(d.get("yes"), bool) or not isinstance(d.get("id"), int):
+        return jsonify(error="bad request"), 400
+    with db_lock, db() as c:
+        u = c.execute("SELECT * FROM updates WHERE id=?", (d["id"],)).fetchone()
+        if not u:
+            return jsonify(error="этого обновления уже нет"), 400
+        if d.get("aid") == "all":
+            c.execute("DELETE FROM upd_to WHERE id=?", (u["id"],))
+            c.execute("UPDATE updates SET everyone=? WHERE id=?", (int(d["yes"]), u["id"]))
+        elif isinstance(d.get("aid"), int) and d["aid"] > 0:
+            if bool(u["everyone"]) == d["yes"]:
+                c.execute("DELETE FROM upd_to WHERE id=? AND aid=?", (u["id"], d["aid"]))
+            else:
+                c.execute("INSERT OR REPLACE INTO upd_to(id, aid, yes) VALUES(?,?,?)", (u["id"], d["aid"], int(d["yes"])))
+        else:
+            return jsonify(error="bad aid"), 400
+    return jsonify(ok=True)
+
+@app.post("/admin/api/upd/drop")
+def admin_upd_drop():
+    d, bad = _admin_json()
+    if bad:
+        return bad
+    with db_lock, db() as c:
+        _upd_drop(c, int(d.get("id") or 0))
+    return jsonify(ok=True)
+
+def _upd_list(c):
+    out = []
+    for u in c.execute("SELECT * FROM updates ORDER BY os DESC, kind").fetchall():
+        to = c.execute("SELECT aid, yes FROM upd_to WHERE id=?", (u["id"],)).fetchall()
+        out.append(dict(id=u["id"], os=u["os"], kind=u["kind"], ver=u["ver"], code=u["code"], size=u["size"], lo=u["lo"], hi=u["hi"], url=u["url"], note=u["note"], ts=u["ts"],
+                        everyone=bool(u["everyone"]), yes=[r["aid"] for r in to if r["yes"]], no=[r["aid"] for r in to if not r["yes"]],
+                        have=u["kind"] == "link" or os.path.exists(upd_file(u))))
+    return out
+
+@app.get("/admin/api/state")
+def admin_state():
+    """Everything the owner has set up. The admin page keeps a copy, because free hosting forgets its files after a restart."""
+    if not _admin_ok():
+        return jsonify(error="unauthorized"), 401
+    with db_lock, db() as c:
+        t = lambda q: [dict(r) for r in c.execute(q).fetchall()]
+        return jsonify(born=c.execute("SELECT v FROM meta WHERE k='born'").fetchone()["v"], updates=_upd_list(c),
+                       users=t("SELECT aid, iid, nick, first_seen, last_seen, hits, os, ver, code, base FROM users"), bans=t("SELECT kind, val, reason, ts, src FROM bans"),
+                       noads=[r["aid"] for r in t("SELECT aid FROM noads")], verified=[r["aid"] for r in t("SELECT aid FROM verified")])
+
+@app.post("/admin/api/restore")
+def admin_restore():
+    """Puts a saved copy back. Nothing that is already here gets overwritten."""
+    d, bad = _admin_json()
+    if bad:
+        return bad
+    now, n = int(time.time()), 0
+    num = lambda x, z=None: x if isinstance(x, int) and not isinstance(x, bool) and 0 <= x < 10**15 else z
+    L = lambda k, t=dict: [x for x in d[k] if isinstance(x, t)][:20000] if isinstance(d.get(k), list) else []
+    with db_lock, db() as c:
+        for r in L("users"):
+            aid = num(r.get("aid")); iid = re.sub(r"[^0-9a-zA-Z]", "", str(r.get("iid", "")))[:64]
+            if not aid or not iid:
+                continue
+            c.execute("""INSERT INTO users(aid, iid, nick, first_seen, last_seen, hits, os, ver, code, base) VALUES(?,?,?,?,?,?,?,?,?,?)
+                         ON CONFLICT(aid, iid) DO UPDATE SET first_seen=MIN(first_seen, excluded.first_seen)""",
+                      (aid, iid, str(r.get("nick", ""))[:40], num(r.get("first_seen"), now), num(r.get("last_seen"), now), num(r.get("hits"), 1),
+                       r.get("os") if r.get("os") in UPD_OS else None, re.sub(r"[^0-9.]", "", str(r.get("ver") or ""))[:12] or None, num(r.get("code")), num(r.get("base"))))
+            n += 1
+        for r in L("bans"):
+            if r.get("kind") in ("aid", "iid") and re.fullmatch(r"[0-9a-zA-Z]{1,64}", str(r.get("val", ""))):
+                c.execute("INSERT OR IGNORE INTO bans(kind,val,reason,ts,src) VALUES(?,?,?,?,?)", (r["kind"], str(r["val"]), str(r.get("reason") or "")[:200], num(r.get("ts"), now), str(r["src"])[:64] if r.get("src") else None))
+        for k in ("noads", "verified"):
+            for aid in L(k, int):
+                if num(aid):
+                    c.execute(f"INSERT OR IGNORE INTO {k}(aid, ts) VALUES(?,?)", (aid, now))
+        for u in L("updates"):   # links come back whole; for files the choice of players comes back after the file itself is uploaded again
+            if u.get("os") not in UPD_OS or u.get("kind") not in ("file", "link"):
+                continue
+            have = c.execute("SELECT * FROM updates WHERE os=? AND kind=?", (u["os"], u["kind"])).fetchone()
+            if not have and u["kind"] == "link" and re.fullmatch(r"https://[a-z0-9.\-]+/[^\s\"'<>\\]{1,300}", str(u.get("url", ""))) and u["url"].split("/")[2] in UPD_LINKS and upd_code(u["os"], u.get("ver")):
+                uid = _upd_put(c, u["os"], "link", str(u["ver"]), upd_code(u["os"], u["ver"]), url=u["url"])
+                have = c.execute("SELECT * FROM updates WHERE id=?", (uid,)).fetchone()
+            if not have or have["code"] != u.get("code") or have["everyone"] or c.execute("SELECT 1 FROM upd_to WHERE id=?", (have["id"],)).fetchone():
+                continue
+            c.execute("UPDATE updates SET everyone=? WHERE id=?", (int(bool(u.get("everyone"))), have["id"]))
+            for k, yes in (("yes", 1), ("no", 0)):
+                for aid in (u[k] if isinstance(u.get(k), list) else [])[:20000]:
+                    if num(aid):
+                        c.execute("INSERT OR REPLACE INTO upd_to(id, aid, yes) VALUES(?,?,?)", (have["id"], aid, yes))
+        if re.fullmatch(r"[0-9]{1,16}", str(d.get("born", ""))):   # the data is the same as before the restart: other browsers of the owner need not offer their copies
+            c.execute("UPDATE meta SET v=? WHERE k='born'", (str(d["born"]),))
+    return jsonify(ok=True, users=n)
+
+ADMIN_PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Admin</title><style>
+*{box-sizing:border-box}
 body{margin:0;background:#15171c;color:#e6e8ec;font:14px/1.4 system-ui,Arial,sans-serif;padding:12px}
-input,button{font:inherit;padding:7px 10px;border-radius:6px;border:1px solid #3a3d46;background:#22252c;color:#fff}
-button{cursor:pointer}.r{background:#b8201c;border-color:#b8201c}.g{background:#2fb35a;border-color:#2fb35a}
-@media(max-width:700px){body{padding:8px}table{font-size:12px}td,th{padding:6px 3px!important}td button{padding:6px}td:first-child{max-width:96px;overflow-wrap:anywhere}}#w{overflow-x:auto}table{width:100%;border-collapse:collapse;margin-top:10px}td,th{padding:6px 5px;border-bottom:1px solid #2b2d33;text-align:left}
-tr.b td{background:#3a1614}.m{color:#8d9199;font-size:12px}#bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+input,button,textarea{font:inherit;padding:7px 10px;border-radius:6px;border:1px solid #3a3d46;background:#22252c;color:#fff}
+button{cursor:pointer}button:disabled{opacity:.5;cursor:default}.r{background:#b8201c;border-color:#b8201c}.g{background:#2fb35a;border-color:#2fb35a}.v{background:#0a8cf0;border-color:#0a8cf0}
+#bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.m{color:#8d9199;font-size:12px}.hid{display:none!important}
+.box{margin-top:12px;border:1px solid #2b2d33;border-radius:10px;padding:10px;background:#1a1d23}.box h2{margin:0 0 6px;font-size:15px}
+.line{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.upd{border-top:1px solid #2b2d33;margin-top:10px;padding-top:10px}.upd b{font-size:15px}.upd .line{margin-top:7px}
+#note{margin-top:10px;padding:9px 10px;border-radius:8px;background:#22252c}#note.bad{background:#5a1a18}#note.ok{background:#174a2a}
+#old{border-color:#8a6a00;background:#2a2410}textarea{width:100%;height:110px;margin-top:8px}
+table{width:100%;border-collapse:collapse;margin-top:10px}td,th{padding:6px 5px;border-bottom:1px solid #2b2d33;text-align:left;vertical-align:middle}
+tr.b td{background:#3a1614}.acts{display:grid;gap:4px;min-width:150px}.acts button{width:100%;white-space:nowrap;font-size:12px}.dev{white-space:nowrap}.st{color:#8d9199;font-size:12px;white-space:normal}.st.ok{color:#3ddc63}.st.bad{color:#ff8a80}
+@media(max-width:820px){
+ body{padding:8px}table,tbody{display:block}#t tr{display:block;border:1px solid #2b2d33;border-radius:10px;margin-bottom:10px;padding:10px;background:#1a1d23}#t tr.h{display:none}
+ #t tr.b{background:#3a1614}tr.b td{background:none}td{display:block;border:0;padding:2px 0}td.n{font-size:17px;font-weight:700;overflow-wrap:anywhere}td[data-l]:before{content:attr(data-l) ": ";color:#8d9199}
+ .acts{grid-template-columns:1fr 1fr;margin-top:8px;gap:6px}.acts button{padding:10px 6px;font-size:13px;white-space:normal}.acts .wide{grid-column:1/3}
+ #q{flex:1 1 100%}}
 </style></head><body>
-<div id="bar"><input id="tok" type="password" placeholder="Admin password"><button id="go">Login</button>
-<input id="q" placeholder="Search nick / ID" style="display:none"><input id="mid" placeholder="Ban by ID" style="display:none;width:130px">
-<button id="mb" class="r" style="display:none">Ban</button><span id="info" class="m"></span></div>
+<div id="bar"><input id="tok" type="password" placeholder="Admin password" autocomplete="current-password"><button id="go">Login</button>
+<input id="q" class="hid" placeholder="Search nick / ID"><input id="mid" class="hid" placeholder="Ban by ID" style="width:130px">
+<button id="mb" class="r hid">Ban</button><span id="info" class="m"></span></div>
+<div id="note" class="hid"></div>
+<div id="old" class="box hid"></div>
+<div id="up" class="box hid"><h2>Обновления мода</h2>
+ <div class="line"><button id="pick" class="g">Загрузить файл обновления</button><button id="lk">Ссылка на большой APK</button><input id="file" type="file" class="hid"></div>
+ <div id="lkf" class="line hid" style="margin-top:8px"><input id="lkv" placeholder="Версия, например 29" style="width:170px"><input id="lku" placeholder="https://t.me/..." style="flex:1 1 200px"><button id="lks" class="g">Сохранить</button></div>
+ <div id="ul"></div></div>
 <div id="w"><table id="t"></table></div>
+<p class="m"><a href="#" id="imp" class="hid" style="color:#8d9199">Вставить список из старой админки</a></p>
 <script>
-var T=sessionStorage.getItem("adm")||"",D=[];
-function api(p,b){return fetch(p,{method:b?"POST":"GET",headers:{"Authorization":"Bearer "+T,"Content-Type":"application/json"},body:b?JSON.stringify(b):undefined}).then(function(r){if(r.status==401){throw new Error("Wrong password")}return r.json()})}
+"use strict";
+var T=sessionStorage.getItem("adm")||"",D=[],U=[],S=null,OS={pc:"ПК",apk:"Телефон"},busy=false,tm=null;
+function $(i){return document.getElementById(i)}
+function el(t,x,c){var e=document.createElement(t);if(x!=null)e.textContent=x;if(c)e.className=c;return e}
+function hid(i,h){$(i).classList.toggle("hid",!!h)}
+function api(p,b,raw){return fetch(p,{method:b!==undefined?"POST":"GET",headers:{"Authorization":"Bearer "+T,"Content-Type":raw?"application/octet-stream":"application/json"},body:b===undefined?undefined:raw?b:JSON.stringify(b)})
+ .then(function(r){if(r.status==401)throw new Error("Wrong password");if(r.status==429)throw new Error("Слишком много запросов, подождите минуту");return r.json().then(function(j){if(!r.ok||j.error)throw new Error(j.error||"ошибка "+r.status);return j})})}
+function note(x,c){var n=$("note");n.textContent=x||"";n.className=x?(c||""):"hid"}
+function err(e){note(e.message==="Failed to fetch"?"Сервер не отвечает, попробуйте ещё раз":e.message,"bad")}
 function ts(x){return x?new Date(x*1000).toLocaleString():""}
-function load(){api("/admin/api/users").then(function(j){D=j.users;sessionStorage.setItem("adm",T);
- ["q","mid","mb"].forEach(function(i){document.getElementById(i).style.display=""});
- document.getElementById("info").textContent=j.count+" users, "+j.banned+" banned";draw()}).catch(function(e){document.getElementById("info").textContent=e.message})}
-function draw(){var q=document.getElementById("q").value.toLowerCase(),t=document.getElementById("t");t.textContent="";
- var h=document.createElement("tr");["Nick","ID","First seen","Last seen","Installs","Status",""].forEach(function(x){var th=document.createElement("th");th.textContent=x;h.appendChild(th)});t.appendChild(h);
- D.filter(function(u){return !q||String(u.aid).indexOf(q)>=0||(u.nick||"").toLowerCase().indexOf(q)>=0}).forEach(function(u){
-  var tr=document.createElement("tr");if(u.banned)tr.className="b";
-  [u.nick,u.aid,ts(u.first),ts(u.last),u.installs,u.banned?"BLOCKED"+(u.reason?" ("+u.reason+")":""):"ok"].forEach(function(x){var td=document.createElement("td");td.textContent=x;tr.appendChild(td)});
-  var td=document.createElement("td"),b=document.createElement("button");
-  if(u.banned){b.textContent="Unban";b.className="g";b.onclick=function(){api("/admin/api/unban",{aid:u.aid}).then(load)}}
-  else{b.textContent="Ban";b.className="r";b.onclick=function(){var r=prompt("Reason (optional) for "+u.nick+" / "+u.aid,"");if(r===null)return;api("/admin/api/ban",{aid:u.aid,reason:r}).then(load)}}
-  var a=document.createElement("button"),on=u.ads!==false;
-  a.textContent=on?"Реклама: вкл":"Реклама: выкл";if(on)a.className="g";a.title=on?"Нажмите, чтобы выключить":"Нажмите, чтобы включить";a.style.cssText="display:block;margin-top:4px;white-space:nowrap;font-size:12px;width:100%";
-  a.onclick=function(){a.disabled=true;api("/admin/api/ads",{aid:u.aid,ads:!on}).then(load).catch(function(e){a.disabled=false;document.getElementById("info").textContent=e.message})};
-  b.style.cssText="display:block;width:100%";
-  var v=document.createElement("button"),vo=!!u.verified;
-  v.textContent=vo?"Verified \u2713":"Verified: нет";v.style.cssText=a.style.cssText+(vo?";background:#0a8cf0;border-color:#0a8cf0":"");
-  v.onclick=function(){v.disabled=true;api("/admin/api/verify",{aid:u.aid,verified:!vo}).then(load).catch(function(e){v.disabled=false;document.getElementById("info").textContent=e.message})};
-  td.appendChild(b);td.appendChild(a);td.appendChild(v);tr.appendChild(td);t.appendChild(tr)})}
-document.getElementById("go").onclick=function(){T=document.getElementById("tok").value;load()};
-document.getElementById("q").oninput=draw;
-document.getElementById("mb").onclick=function(){var v=document.getElementById("mid").value.trim();if(!/^\d+$/.test(v))return;api("/admin/api/ban",{aid:+v,reason:"manual"}).then(function(){document.getElementById("mid").value="";load()})};
+function mb(n){return(n/1048576).toFixed(1)+" МБ"}
+/* ---- вход и список ---- */
+function load(){return api("/admin/api/users").then(function(j){D=j.users;U=j.updates||[];sessionStorage.setItem("adm",T);["q","mid","mb","up","imp"].forEach(function(i){hid(i,false)});
+ $("info").textContent=j.count+" users, "+j.banned+" banned";drawUpd();draw();return copy()}).catch(function(e){$("info").textContent=e.message})}
+function sent(u,aid){return u.yes.indexOf(aid)>=0?true:u.no.indexOf(aid)>=0?false:u.everyone}
+/* что происходит с обновлением u у игрока на устройстве d */
+function how(u,d,on){
+ if(d.code>=u.code)return["обновлён",u.kind==="file"&&d.code===u.code?"ok":"ok"];
+ if(u.kind==="file"&&(d.base<u.lo||d.base>u.hi))return["нужен новый APK, малое не подойдёт",""];
+ if(!on)return["не отправлено",""];if(!u.have)return["файла нет на сервере, загрузите ещё раз","bad"];if(d.st==="off")return["игрок выключил автообновление","bad"];
+ if(u.kind==="link")return["видит кнопку «Новая версия»",""];
+ if(d.stc===u.code||d.st==="bad"){if(d.st==="ready")return[u.os==="pc"?"скачано, ждёт закрытия игры":"скачано, включится при следующем запуске",""];if(d.st.indexOf("load")===0)return["скачивает "+(+d.st.split(":")[1]||0)+"%",""];
+  if(d.st==="fail")return["не запустилось, вернулась прошлая версия","bad"];if(d.st==="bad")return["файл не прошёл проверку","bad"]}
+ return["отправлено, ждёт игрока",""]}
+function btn(x,c,f){var b=el("button",x,c);b.onclick=function(){b.disabled=true;note("");f().then(load).catch(function(e){b.disabled=false;err(e)})};return b}
+function draw(){var q=$("q").value.toLowerCase(),t=$("t"),h=el("tr",null,"h");t.textContent="";
+ ["Nick","ID","First seen","Last seen","Installs","Status","Версия мода",""].forEach(function(x){h.appendChild(el("th",x))});t.appendChild(h);
+ D.filter(function(u){return!q||String(u.aid).indexOf(q)>=0||(u.nick||"").toLowerCase().indexOf(q)>=0}).forEach(function(u){
+  var tr=el("tr",null,u.banned?"b":"");
+  [["",u.nick||"—","n"],["ID",u.aid],["First seen",ts(u.first)],["Last seen",ts(u.last)],["Installs",u.installs],["Status",u.banned?"BLOCKED"+(u.reason?" ("+u.reason+")":""):"ok"]].forEach(function(x){var d=el("td",x[1],x[2]||"");if(x[0])d.setAttribute("data-l",x[0]);tr.appendChild(d)});
+  var dv=el("td"),ac=el("td"),a=el("div",null,"acts"),dev=u.dev||[];
+  if(!dev.length)dv.appendChild(el("div",u.installs?"старая, автообновления в ней ещё нет":"","st"));
+  dev.forEach(function(d){dv.appendChild(el("div",OS[d.os]+" "+d.ver,"dev"))});
+  U.forEach(function(p){dev.filter(function(d){return d.os===p.os}).forEach(function(d){var on=sent(p,u.aid),s=how(p,d,on),nm=OS[p.os]+" "+p.ver;
+   dv.appendChild(el("div",nm+": "+s[0],"st "+s[1]));if(d.code>=p.code)return;
+   a.appendChild(btn(on?nm+": отправлено ✓":"Отправить "+nm,"wide "+(on?"g":""),function(){return api("/admin/api/upd/send",{id:p.id,aid:u.aid,yes:!on})}))})});
+  var on=u.ads!==false,vo=!!u.verified;
+  a.appendChild(u.banned?btn("Unban","g",function(){return api("/admin/api/unban",{aid:u.aid})}):btn("Ban","r",function(){var r=prompt("Reason (optional) for "+u.nick+" / "+u.aid,"");if(r===null)return Promise.resolve();return api("/admin/api/ban",{aid:u.aid,reason:r})}));
+  a.appendChild(btn(on?"Реклама: вкл":"Реклама: выкл",on?"g":"",function(){return api("/admin/api/ads",{aid:u.aid,ads:!on})}));
+  a.appendChild(btn(vo?"Verified ✓":"Verified: нет",vo?"v wide":"wide",function(){return api("/admin/api/verify",{aid:u.aid,verified:!vo})}));
+  tr.appendChild(dv);ac.appendChild(a);tr.appendChild(ac);t.appendChild(tr)})}
+/* ---- обновления ---- */
+function drawUpd(){var b=$("ul");b.textContent="";
+ if(!U.length)b.appendChild(el("p","Файлов пока нет. Загрузите файл обновления, потом выберите, кому его отправить.","m"));
+ U.forEach(function(p){var d=el("div",null,"upd"),n=0,ok=0,all=0;
+  D.forEach(function(u){(u.dev||[]).filter(function(x){return x.os===p.os}).forEach(function(x){all++;if(x.code>=p.code)ok++;else if(sent(p,u.aid)&&!u.banned)n++})});
+  d.appendChild(el("b",OS[p.os]+" "+p.ver+(p.kind==="link"?" (ссылка)":"")));d.appendChild(el("div",(p.kind==="link"?p.url:mb(p.size))+" · загружено "+ts(p.ts),"m"));if(p.note)d.appendChild(el("div",p.note));
+  d.appendChild(el("div","Обновились: "+ok+" из "+all+", ждут: "+n+(p.everyone?". Отправляется всем, и новым игрокам тоже":"")+(p.have?"":". Файл пропал с сервера, загрузите его ещё раз"),"m"));
+  var l=el("div",null,"line");
+  if(p.everyone||p.yes.length)l.appendChild(btn("Остановить","r",function(){return api("/admin/api/upd/send",{id:p.id,aid:"all",yes:false})}));
+  if(!p.everyone)l.appendChild(btn("Отправить всем","g",function(){return confirm("Отправить "+OS[p.os]+" "+p.ver+" всем игрокам?")?api("/admin/api/upd/send",{id:p.id,aid:"all",yes:true}):Promise.resolve()}));
+  l.appendChild(btn("Удалить","",function(){return confirm("Удалить "+OS[p.os]+" "+p.ver+" с сервера?")?api("/admin/api/upd/drop",{id:p.id}):Promise.resolve()}));
+  d.appendChild(l);b.appendChild(d)})}
+var PART=1048576;
+function send(f){ // файл уходит частями по мегабайту: связь на телефоне рвётся, и тогда повторяем только одну часть
+ var t=Date.now().toString(36)+Math.random().toString(36).slice(2,8),off=0,bad=0;busy=true;$("pick").disabled=true;
+ function step(){if(off>=f.size)return api("/admin/api/upd/done",{t:t});note("Загружаю "+f.name+": "+Math.floor(off*100/f.size)+"%");
+  return f.slice(off,off+PART).arrayBuffer().then(function(b){return api("/admin/api/upd/part?t="+t+"&off="+off,b,true)}).then(function(j){bad=0;off=j.have},function(e){if(/password|большой/.test(e.message)||++bad>6)throw e;return new Promise(function(r){setTimeout(r,1500*bad)})}).then(step)}
+ return step().then(function(j){return keep(j.os,f).then(function(){note(OS[j.os]+" "+j.ver+" загружена. Теперь выберите, кому отправить: кнопка у игрока или «Отправить всем».","ok")})}).catch(err).then(function(){busy=false;$("pick").disabled=false;return load()})}
+$("pick").onclick=function(){$("file").value="";$("file").click()};
+$("file").onchange=function(){var f=this.files[0];if(f)send(f)};
+$("lk").onclick=function(){$("lkf").classList.toggle("hid")};
+$("lks").onclick=function(){note("");api("/admin/api/upd/link",{os:"apk",ver:$("lkv").value,url:$("lku").value}).then(function(){hid("lkf",true);$("lkv").value=$("lku").value="";note("Ссылка сохранена. Теперь выберите, кому её показать.","ok");return load()}).catch(err)};
+/* ---- копия настроек в этом браузере: бесплатный хостинг после перезапуска забывает свои файлы ---- */
+function idb(m,f){return new Promise(function(ok){try{var q=indexedDB.open("adm",1);q.onupgradeneeded=function(){q.result.createObjectStore("f")};q.onerror=function(){ok(null)};q.onsuccess=function(){try{var t=q.result.transaction("f",m),r=f(t.objectStore("f"));t.oncomplete=function(){ok(r&&r.result)};t.onerror=t.onabort=function(){ok(null)}}catch(e){ok(null)}}}catch(e){ok(null)}})}
+function keep(os,f){return idb("readwrite",function(s){return s.put(f,os)})}
+function saved(){try{return JSON.parse(localStorage.getItem("adm_copy"))}catch(e){return null}}
+function rich(s){return s?s.noads.length+s.verified.length+s.bans.length+s.updates.length:0}
+function copy(){return api("/admin/api/state").then(function(s){S=s;var o=saved();
+ if(o&&o.born!==s.born&&rich(o)&&!o.skip){var b=$("old");b.textContent="";hid("old",false);b.appendChild(el("div","Сервер перезапускался и забыл настройки. В этом браузере есть копия: игроков "+new Set(o.users.map(function(u){return u.aid})).size+", Verified "+o.verified.length+", без рекламы "+o.noads.length+", обновлений "+o.updates.length+"."));
+  var l=el("div",null,"line");l.style.marginTop="8px";l.appendChild(btn("Вернуть всё","g",function(){return back(o)}));l.appendChild(btn("Не нужно","",function(){localStorage.setItem("adm_copy",JSON.stringify(s));hid("old",true);return Promise.resolve()}));b.appendChild(l);return}
+ hid("old",true);localStorage.setItem("adm_copy",JSON.stringify(s))}).catch(function(){})}
+function back(o){var fs=o.updates.filter(function(u){return u.kind==="file"}),i=0;
+ function next(){if(i>=fs.length)return Promise.resolve();var u=fs[i++];return idb("readonly",function(s){return s.get(u.os)}).then(function(f){if(!f)return;var t=Date.now().toString(36)+"r"+i,off=0;
+  function step(){if(off>=f.size)return api("/admin/api/upd/done",{t:t});note("Возвращаю файл "+OS[u.os]+" "+u.ver+": "+Math.floor(off*100/f.size)+"%");return f.slice(off,off+PART).arrayBuffer().then(function(b){return api("/admin/api/upd/part?t="+t+"&off="+off,b,true)}).then(function(j){off=j.have;return step()})}
+  return step().catch(function(){})}).then(next)}
+ return next().then(function(){return api("/admin/api/restore",o)}).then(function(){hid("old",true);note("Настройки возвращены.","ok")})}
+/* список из прежней админки: выделить всю страницу, скопировать и вставить сюда */
+function parseOld(x){var o={users:[],noads:[],verified:[],bans:[]},re=/(\S+)\s+(\d{6,12})\s+(\d{1,2}[.\/]\d{1,2}[.\/]\d{4},?\s+\d{1,2}:\d{2}:\d{2}[^\S\n]*(?:[AP]M)?)\s+(\d{1,2}[.\/]\d{1,2}[.\/]\d{4},?\s+\d{1,2}:\d{2}:\d{2}[^\S\n]*(?:[AP]M)?)\s+(\d+)/g,m,L=[];
+ function time(s){var a=/(\d+)([.\/])(\d+)[.\/](\d+),?\s+(\d+):(\d+):(\d+)\s*([AP]M)?/.exec(s);if(!a)return 0;var d=+a[1],mo=+a[3],h=+a[5];if(a[2]==="/"&&a[8]||mo>12){var z=d;d=mo;mo=z}if(a[8])h=h%12+(a[8]==="PM"?12:0);return Math.floor(new Date(+a[4],mo-1,d,h,+a[6],+a[7]).getTime()/1000)||0}
+ while((m=re.exec(x)))L.push({i:m.index,e:re.lastIndex,n:/Verified:?\s$/.test(x.slice(Math.max(0,m.index-10),m.index))?"":m[1],a:+m[2],f:time(m[3]),l:time(m[4])}); // ника не было: перед номером стоит конец прошлой строки
+ L.forEach(function(u,k){var s=x.slice(u.e,k+1<L.length?L[k+1].i:x.length);o.users.push({aid:u.a,iid:"old"+u.a,nick:u.n,first_seen:u.f,last_seen:u.l,hits:1});
+  if(/Реклама: выкл/.test(s))o.noads.push(u.a);if(/Verified\s*✓/.test(s))o.verified.push(u.a);var b=/BLOCKED(?:\s*\(([^)]*)\))?/.exec(s);if(b)o.bans.push({kind:"aid",val:String(u.a),reason:b[1]||"",ts:u.l})});return o}
+$("imp").onclick=function(e){e.preventDefault();var b=$("old");b.textContent="";hid("old",false);b.appendChild(el("div","Откройте старую админку, выделите всю страницу, скопируйте и вставьте сюда. Вернутся отметки Verified, выключенная реклама и баны."));
+ var a=el("textarea"),l=el("div",null,"line");l.style.marginTop="8px";b.appendChild(a);l.appendChild(btn("Вернуть","g",function(){var o=parseOld(a.value);if(!o.users.length)return Promise.reject(new Error("Не нашёл в тексте игроков. Скопируйте страницу целиком."));
+  return api("/admin/api/restore",o).then(function(){hid("old",true);note("Готово: игроков "+o.users.length+", Verified "+o.verified.length+", без рекламы "+o.noads.length+", банов "+o.bans.length+".","ok")})}));l.appendChild(btn("Закрыть","",function(){hid("old",true);return Promise.resolve()}));b.appendChild(l);b.scrollIntoView();a.focus()};
+/* ---- кнопки сверху ---- */
+$("go").onclick=function(){T=$("tok").value;load()};$("tok").onkeydown=function(e){if(e.key==="Enter")$("go").onclick()};
+$("q").oninput=draw;
+$("mb").onclick=function(){var v=$("mid").value.trim();if(!/^\d+$/.test(v))return;api("/admin/api/ban",{aid:+v,reason:"manual"}).then(function(){$("mid").value="";load()}).catch(err)};
 if(T)load();
+setInterval(function(){if(T&&D.length&&!busy&&!document.hidden&&$("old").classList.contains("hid")&&!(document.activeElement&&/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)&&document.activeElement.value))load()},20000);
 </script></body></html>"""
 
 @app.get("/api/health")
@@ -805,6 +1192,7 @@ def health():
 
 init_db()
 init_users()
+init_updates()
 _started = False
 def start_background():
     global _started
