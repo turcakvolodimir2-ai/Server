@@ -1,8 +1,8 @@
 """AURA FARMING rating server.
 
-Polls the Wargaming Blitz API for the players in nicks.txt (plus anything added
-to the players table), computes weekly WN8 and average damage, and serves the
-top players as JSON. Only read-only GET endpoints are exposed.
+The weekly rating (wins and average damage) lists everyone who uses the mod and nobody else.
+The players in nicks.txt / players.txt are only served as a list (/api/players) for the
+top of rating battles, which the mod builds itself.
 
 Config (environment variables):
   WG_APP_ID        Wargaming application_id (required)
@@ -17,7 +17,7 @@ Config (environment variables):
   ADMIN_TOKEN      password for /admin (user list, ban/unban, updates); admin is disabled if empty
   UPD_DIR          where uploaded updates are kept (default: folder "updates" next to DB_FILE)
 """
-import base64, hashlib, hmac, json, os, re, sqlite3, threading, time, datetime as dt
+import base64, hashlib, hmac, json, os, re, sqlite3, threading, time, zlib, datetime as dt
 from collections import defaultdict, deque
 from zoneinfo import ZoneInfo
 import requests
@@ -457,9 +457,6 @@ def worker():
                     with db_lock, db() as c:
                         c.execute("INSERT OR REPLACE INTO meta VALUES('tournament_discover',?)", (("error: " + str(ex))[:200],))
                         c.execute("INSERT OR REPLACE INTO meta VALUES('last_discover',?)", (str(int(time.time())),))
-            poll_batch()
-            with db_lock, db() as c:
-                c.execute("INSERT OR REPLACE INTO meta VALUES('last_cycle',?)", (str(int(time.time())),))
         except Exception as ex:  # never let the worker die
             with db_lock, db() as c:
                 c.execute("INSERT OR REPLACE INTO meta VALUES('last_error',?)", (str(ex)[:200],))
@@ -481,32 +478,6 @@ def cors(resp):
     resp.headers["Access-Control-Allow-Origin"] = "*"
     resp.headers["Access-Control-Allow-Methods"] = "GET"
     return resp
-
-@app.get("/api/rating")
-def rating():
-    mode = "dmg" if request.args.get("mode") == "dmg" else "wn8"
-    try:
-        limit = max(1, min(1000, int(request.args.get("limit", 100))))
-    except ValueError:
-        limit = 100
-    per = period_info()
-    with db_lock, db() as c:
-        rows = c.execute("""SELECT p.aid, p.nick, r.battles, r.wn8, r.avg_dmg, r.updated, r.wins
-                            FROM players p JOIN results r ON r.aid = p.aid AND r.period = ?
-                            WHERE r.battles >= ?""", (per["key"], MIN_BATTLES)).fetchall()
-        last = c.execute("SELECT v FROM meta WHERE k='last_cycle'").fetchone()
-    key = (lambda r: (r["avg_dmg"], r["battles"])) if mode == "dmg" else (lambda r: (r["wn8"], r["battles"]))
-    rows = sorted(rows, key=key, reverse=True)[:limit]
-    return jsonify(
-        mode=mode, period=per["key"],
-        period_start=per["start"].isoformat(), period_end=per["end"].isoformat(),
-        last_cycle=int(last["v"]) if last else None,
-        players=[{"nick": r["nick"], "account_id": r["aid"], "battles": int(r["battles"]),
-                  "wn8": round(r["wn8"]), "avg_dmg": round(r["avg_dmg"]),
-                  "winrate": round(100.0 * r["wins"] / r["battles"], 2) if r["battles"] else 0.0,
-                  "updated": r["updated"]} for r in rows],
-    )
-
 
 PAGE_TEMPLATE = """<!doctype html>
 <html lang="ru"><head><meta charset="utf-8">
@@ -546,7 +517,7 @@ td.nick{text-align:left;max-width:0;overflow:hidden;text-overflow:ellipsis;white
 <main>
   <div id="err" class="err"></div>
   <div id="pod" class="podium"></div>
-  <table><thead><tr><th>#</th><th style="text-align:left">Ник</th><th>Бои</th><th>ВР %</th><th id="vh">WN8</th></tr></thead>
+  <table><thead><tr><th>#</th><th style="text-align:left">Ник</th><th>Бои</th><th>ВР %</th><th id="vh">Ср. урон</th></tr></thead>
   <tbody id="rows"></tbody></table>
 </main>
 <script>
@@ -561,7 +532,7 @@ function render(){
     document.getElementById("bd").classList.toggle("on",mode==="dmg");
   document.getElementById("vh").textContent=mode==="dmg"?"Ср. урон":"WN8";
   if(!list){return}
-  const top=list.slice(0,100), t3=top.slice(0,3), rest=top.slice(3);
+  const need=(store.meta&&store.meta.min_battles)||0, ok=list.filter(p=>p.battles>=need), low=list.filter(p=>p.battles<need), top=ok.slice(0,100), t3=top.slice(0,3), rest=top.slice(3);
   const order=[1,0,2], sizes=[52,41,34], margins=["-14px","0","10px"];
   let pod='';
   order.forEach(k=>{const p=t3[k];if(!p)return;const c=MEDAL[k];
@@ -572,13 +543,15 @@ function render(){
       '<div class="val" style="color:'+c+'">'+val(p)+'</div></div>'});
   document.getElementById("pod").innerHTML=pod;
   document.getElementById("rows").innerHTML=rest.map((p,i)=>
-    '<tr><td>'+(i+4)+'</td><td class="nick">'+esc(p.nick)+'</td><td>'+p.battles+'</td><td>'+p.winrate+'%</td><td>'+val(p)+'</td></tr>').join("");
+    '<tr><td>'+(i+4)+'</td><td class="nick">'+esc(p.nick)+'</td><td>'+p.battles+'</td><td>'+p.winrate+'%</td><td>'+val(p)+'</td></tr>').join("")+
+    (low.length?'<tr><td colspan="5" style="text-align:center;color:#9aa3b2;font-size:12px">Ещё не набрали '+need+' боёв за неделю</td></tr>':'')+low.map(p=>
+    '<tr style="opacity:.7"><td>·</td><td class="nick">'+esc(p.nick)+'</td><td>'+p.battles+'</td><td>'+(p.battles?p.winrate+'%':'—')+'</td><td>'+(p.battles?val(p):'—')+'</td></tr>').join("");
   const m=store.meta;
-  if(m){document.getElementById("meta").textContent="неделя с "+new Date(m.period_start).toLocaleDateString("ru-RU")+" 13:00 · обновлено "+new Date(m.last_cycle*1000).toLocaleTimeString("ru-RU")}
+  if(m){document.getElementById("meta").textContent="игроки мода: "+m.total+" · неделя с "+new Date(m.period_start).toLocaleDateString("ru-RU")+" 13:00 · обновлено "+(m.last_cycle?new Date(m.last_cycle*1000).toLocaleTimeString("ru-RU"):"сейчас")}
 }
 async function load(){
   try{
-    const a=await fetch("/api/rating?mode=dmg&limit=100",{cache:"no-store"}).then(r=>r.json());
+    const a=await fetch("/api/rating?mode=dmg&limit=1000",{cache:"no-store"}).then(r=>r.json());
     store.dmg=a.players; store.meta=a;
     document.getElementById("err").textContent="";
     render();
@@ -629,6 +602,8 @@ def hello():
         return jsonify(banned=False)
     now = int(time.time())
     with db_lock, db() as c:
+        if not c.execute("SELECT 1 FROM users WHERE aid=?", (aid,)).fetchone():
+            _week_wake.set()
         c.execute("""INSERT INTO users(aid, iid, nick, first_seen, last_seen, hits) VALUES(?,?,?,?,?,1)
                      ON CONFLICT(aid, iid) DO UPDATE SET nick=excluded.nick,
                      last_seen=excluded.last_seen, hits=hits+1""", (aid, iid, nick, now, now))
@@ -639,7 +614,8 @@ def hello():
                       (iid, "linked", now, str(aid)))
         na = c.execute("SELECT 1 FROM noads WHERE aid=?", (aid,)).fetchone()
         ve = c.execute("SELECT 1 FROM verified WHERE aid=?", (aid,)).fetchone()
-    return jsonify(banned=bool(ba or bi), ads=not na, verified=bool(ve))
+        born = c.execute("SELECT v FROM meta WHERE k='born'").fetchone()
+    return jsonify(banned=bool(ba or bi), ads=not na, verified=bool(ve), born=born["v"] if born else None)
 
 def _admin_ok():
     if not ADMIN_TOKEN:
@@ -750,6 +726,196 @@ def admin_verify():
         else:
             c.execute("DELETE FROM verified WHERE aid=?", (aid,))
     return jsonify(ok=True)
+
+# ---------- ratings (damage, wins, rating battles): only the people who use the mod, and all of them ----------
+WEEK_EVERY = int(os.environ.get("WEEK_EVERY", "30"))                    # seconds between updates of the rating
+WEEK_ALIVE = int(os.environ.get("WEEK_ALIVE", str(30 * 86400)))         # who has not opened the mod for this long leaves the rating
+RANK_MIN = int(os.environ.get("RANK_MIN", "20"))                        # places are given from this many battles a week
+
+_week_wake = threading.Event()                                          # a new player of the mod: count him right away
+
+def init_week():
+    with db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS mod_week (period TEXT, aid INTEGER, b0 INTEGER, w0 INTEGER, d0 INTEGER,
+            b INTEGER, w INTEGER, d INTEGER, updated INTEGER, nick TEXT, PRIMARY KEY(period, aid))""")
+        c.execute("CREATE TABLE IF NOT EXISTS mod_rb (aid INTEGER PRIMARY KEY, score INTEGER, cal INTEGER, season INTEGER, battles INTEGER)")
+
+def mod_players(c):
+    """Accounts whose mod was seen lately; banned players are left out."""
+    rows = c.execute("""SELECT DISTINCT aid FROM users WHERE last_seen >= ?
+                        AND CAST(aid AS TEXT) NOT IN (SELECT val FROM bans WHERE kind='aid')""", (int(time.time()) - WEEK_ALIVE,))
+    return {r["aid"] for r in rows}
+
+def week_ask(part):
+    """Totals of these accounts. One impossible id makes the game refuse the whole request, so then it is asked in halves."""
+    try:
+        return wg("account/info/", {"account_id": ",".join(map(str, part)), "extra": "statistics.rating",
+                                    "fields": "nickname,statistics.all.battles,statistics.all.wins,statistics.all.damage_dealt,"
+                                              "statistics.rating.battles,statistics.rating.mm_rating,statistics.rating.calibration_battles_left,"
+                                              "statistics.rating.current_season"}) or {}
+    except ApiError as ex:
+        if "ACCOUNT_ID" not in str(ex) or len(part) < 2:
+            return None
+        h = len(part) // 2
+        a, b = week_ask(part[:h]), week_ask(part[h:])
+        return None if a is None and b is None else dict(a or {}, **(b or {}))
+
+def week_cycle():
+    """Asks the game for the totals of every mod user (100 accounts per call) and counts what was played since Monday 13:00.
+    The first answer of the week, or the first one after the mod was installed, is the starting point."""
+    per = period_info()["key"]
+    with db_lock, db() as c:
+        who = mod_players(c)
+    aids, n = sorted(who), 0
+    for i in range(0, len(aids), 100):
+        part = aids[i:i + 100]
+        data = week_ask(part)
+        if data is None:
+            continue  # keep the last known numbers
+        now = int(time.time())
+        with db_lock, db() as c:
+            for aid in part:
+                info = data.get(str(aid)) or {}
+                a = (info.get("statistics") or {}).get("all") or {}
+                b, w, d, nick = a.get("battles"), a.get("wins"), a.get("damage_dealt"), str(info.get("nickname") or "")[:40]
+                if not nick or not all(isinstance(x, int) for x in (b, w, d)):
+                    continue   # no such account in this region
+                r = c.execute("SELECT * FROM mod_week WHERE period=? AND aid=?", (per, aid)).fetchone()
+                if not r:
+                    c.execute("INSERT INTO mod_week VALUES(?,?,?,?,?,?,?,?,?,?)", (per, aid, b, w, d, b, w, d, now, nick))
+                elif b >= r["b0"]:
+                    c.execute("UPDATE mod_week SET b=?, w=?, d=?, updated=?, nick=? WHERE period=? AND aid=?", (b, w, d, now, nick, per, aid))
+                q = (info.get("statistics") or {}).get("rating") or {}   # the same points that the game shows: calibration must be over
+                rb, cal, mm = int(q.get("battles") or 0), int(q.get("calibration_battles_left") or 0), float(q.get("mm_rating") or 0)
+                c.execute("INSERT OR REPLACE INTO mod_rb VALUES(?,?,?,?,?)", (aid, round(mm * 10 + 3000) if rb > 0 and not cal and mm > 0 else 0,
+                                                                                  cal if rb > 0 else 0, int(q.get("current_season") or 0), rb))
+                n += 1
+            c.execute("INSERT OR REPLACE INTO meta VALUES('last_cycle',?)", (str(now),))
+    with db_lock, db() as c:   # the last three weeks are enough
+        old = [r["period"] for r in c.execute("SELECT DISTINCT period FROM mod_week ORDER BY period DESC")][3:]
+        for p in old:
+            c.execute("DELETE FROM mod_week WHERE period=?", (p,))
+    return n
+
+def week_worker():
+    while True:
+        try:
+            week_cycle()
+        except Exception as ex:  # never let the worker die
+            with db_lock, db() as c:
+                c.execute("INSERT OR REPLACE INTO meta VALUES('last_error',?)", (("week: " + str(ex))[:200],))
+        time.sleep(min(3, WEEK_EVERY))
+        _week_wake.wait(max(0, WEEK_EVERY - 3))
+        _week_wake.clear()
+
+@app.get("/api/rating")
+def rating():
+    mode = request.args.get("mode") if request.args.get("mode") in ("win", "rb") else "dmg"
+    try:
+        limit = max(1, min(1000, int(request.args.get("limit", 100))))
+    except ValueError:
+        limit = 100
+    per = period_info()
+    with db_lock, db() as c:
+        who = mod_players(c)
+        got, nicks = {}, {}   # nicks come from the game, not from the mod: a made-up name cannot get in here
+        for r in c.execute("SELECT * FROM mod_week ORDER BY period"):
+            nicks[r["aid"]] = r["nick"]
+            if r["period"] == per["key"]:
+                got[r["aid"]] = r
+        rbs = {r["aid"]: r for r in c.execute("SELECT * FROM mod_rb") if r["aid"] in who}
+        last = c.execute("SELECT v FROM meta WHERE k='last_cycle'").fetchone()
+    season = max([r["season"] for r in rbs.values() if r["battles"]] or [0])   # points of a past season do not count
+    out = []
+    for aid in who & set(nicks):
+        r, q = got.get(aid), rbs.get(aid)
+        q = q if q and q["season"] == season else None
+        n, w, d = (max(0, r["b"] - r["b0"]), max(0, r["w"] - r["w0"]), max(0, r["d"] - r["d0"])) if r else (0, 0, 0)
+        out.append({"nick": nicks[aid], "account_id": aid, "battles": n, "wn8": 0, "avg_dmg": round(d / n) if n else 0,
+                    "winrate": round(100.0 * min(w, n) / n, 2) if n else 0.0, "updated": r["updated"] if r else 0,
+                    "rb": q["score"] if q else 0, "rb_cal": q["cal"] if q else 0})
+    val = "winrate" if mode == "win" else "avg_dmg"
+    out.sort(key=(lambda p: (p["rb"], p["rb_cal"] > 0, -p["rb_cal"])) if mode == "rb" else
+             (lambda p: (p["battles"] >= RANK_MIN, p[val] if p["battles"] >= RANK_MIN else p["battles"], p["battles"], p["avg_dmg"])), reverse=True)
+    return jsonify(mode=mode, mod=True, min_battles=RANK_MIN, total=len(out), period=per["key"],
+                   period_start=per["start"].isoformat(), period_end=per["end"].isoformat(),
+                   last_cycle=int(last["v"]) if last else None, players=out[:limit])
+
+# A restart of a free hosting wipes the files of the server, and with them the starting points of the week. So every mod keeps
+# a copy of them, sealed by the server: after a restart the first mod to come gives it back. Nobody but the server can read
+# or forge it, because the key is made from ADMIN_TOKEN.
+def _snap_key(what):
+    return hmac.new(ADMIN_TOKEN.encode(), b"week-copy-2 " + what, hashlib.sha256).digest()
+
+def _snap_mix(data, iv):
+    k, out = _snap_key(b"mix"), bytearray()
+    for i in range(0, len(data), 32):
+        out += bytes(a ^ b for a, b in zip(data[i:i + 32], hmac.new(k, iv + i.to_bytes(8, "big"), hashlib.sha256).digest()))
+    return bytes(out)
+
+def _snap_seal(data):
+    iv = hmac.new(_snap_key(b"iv"), data, hashlib.sha256).digest()[:16]
+    z = iv + _snap_mix(data, iv)
+    return base64.urlsafe_b64encode(z + hmac.new(_snap_key(b"sign"), z, hashlib.sha256).digest()).decode()
+
+def _snap_open(text):
+    """The sealed data, or None if the text is damaged, foreign or forged."""
+    try:
+        raw = base64.urlsafe_b64decode(str(text or "").strip().encode())
+    except Exception:
+        return None
+    z, sign = raw[:-32], raw[-32:]
+    if len(z) < 16 or not ADMIN_TOKEN or not hmac.compare_digest(sign, hmac.new(_snap_key(b"sign"), z, hashlib.sha256).digest()):
+        return None
+    return _snap_mix(z[16:], z[:16])
+
+def snap_make(c):
+    per = period_info()["key"]
+    base = {r["aid"]: [r["b0"], r["w0"], r["d0"], r["nick"]] for r in c.execute("SELECT * FROM mod_week WHERE period=?", (per,))}
+    seen = {r["aid"]: [r["n"], r["f"], r["l"]] for r in c.execute("SELECT aid, MAX(nick) n, MIN(first_seen) f, MAX(last_seen) l FROM users GROUP BY aid")}
+    rows = [[aid] + seen[aid] + base.get(aid, []) for aid in sorted(mod_players(c))]
+    return _snap_seal(zlib.compress(json.dumps({"p": per, "u": rows}, ensure_ascii=False, separators=(",", ":")).encode(), 9))
+
+def snap_take(c, text):
+    """Puts the copy back. The start of the week is the smallest total anyone remembers: totals of an account only grow."""
+    z = _snap_open(text)
+    if z is None:
+        return 0
+    d = json.loads(zlib.decompressobj().decompress(z, 4 * 1024 * 1024))
+    per, n = period_info()["key"], 0
+    for r in d.get("u", [])[:20000]:
+        aid, nick, first, last = r[:4]
+        if not c.execute("SELECT 1 FROM users WHERE aid=?", (aid,)).fetchone():
+            c.execute("INSERT INTO users(aid, iid, nick, first_seen, last_seen, hits) VALUES(?,'oldkeep',?,?,?,0)", (aid, nick, first, last))
+            n += 1
+        if d.get("p") == per and len(r) == 8:
+            have = c.execute("SELECT * FROM mod_week WHERE period=? AND aid=?", (per, aid)).fetchone()
+            if not have:
+                c.execute("INSERT INTO mod_week VALUES(?,?,?,?,?,?,?,?,0,?)", (per, aid, r[4], r[5], r[6], r[4], r[5], r[6], r[7])); n += 1
+            elif r[4] < have["b0"]:
+                c.execute("UPDATE mod_week SET b0=?, w0=?, d0=? WHERE period=? AND aid=?", (r[4], r[5], r[6], per, aid)); n += 1
+    return n
+
+@app.route("/api/keep", methods=["GET", "POST"])
+def keep():
+    if not ADMIN_TOKEN:
+        return jsonify(ok=False)
+    iid = re.sub(r"[^0-9a-zA-Z]", "", request.args.get("iid", ""))[:64]
+    aid = request.args.get("aid", "")
+    with db_lock, db() as c:
+        if not aid.isdigit() or len(aid) > 12 or not c.execute("SELECT 1 FROM users WHERE aid=? AND iid=?", (int(aid), iid)).fetchone():
+            return jsonify(ok=False)
+        n = 0
+        if request.method == "POST":
+            if (request.content_length or 0) > 1024 * 1024:
+                return jsonify(ok=False), 413
+            try:
+                n = snap_take(c, request.get_data(as_text=True))
+            except Exception:
+                n = 0
+            if n:
+                _week_wake.set()
+        return jsonify(ok=True, back=n, born=c.execute("SELECT v FROM meta WHERE k='born'").fetchone()["v"], copy=snap_make(c))
 
 # ---------- updates of the mod: the owner uploads a signed file and chooses who gets it ----------
 UPD_DIR = os.environ.get("UPD_DIR", os.path.join(os.path.dirname(os.path.abspath(DB_FILE)), "updates"))
@@ -1193,6 +1359,7 @@ def health():
 init_db()
 init_users()
 init_updates()
+init_week()
 _started = False
 def start_background():
     global _started
@@ -1200,6 +1367,7 @@ def start_background():
         return
     _started = True
     threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=week_worker, daemon=True).start()
 
 if os.environ.get("NO_WORKER") != "1":
     start_background()   # also runs when started by gunicorn
