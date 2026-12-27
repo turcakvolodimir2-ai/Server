@@ -643,15 +643,16 @@ def admin_users():
         noads = {r["aid"] for r in c.execute("SELECT aid FROM noads")}
         ver = {r["aid"] for r in c.execute("SELECT aid FROM verified")}
         dev = {}   # newest PC and newest phone of every player
-        for r in c.execute("SELECT aid, os, ver, code, base, st, stc, last_seen FROM users WHERE os IS NOT NULL ORDER BY last_seen DESC"):
-            dev.setdefault(r["aid"], {}).setdefault(r["os"], dict(os=r["os"], ver=r["ver"], code=r["code"] or 0, base=r["base"] or 0, st=r["st"] or "", stc=r["stc"] or 0, last=r["last_seen"]))
+        for r in c.execute("SELECT aid, os, ver, code, base, st, stc, last_seen, air, airt, airm FROM users WHERE os IS NOT NULL ORDER BY last_seen DESC"):
+            dev.setdefault(r["aid"], {}).setdefault(r["os"], dict(os=r["os"], ver=r["ver"], code=r["code"] or 0, base=r["base"] or 0, st=r["st"] or "", stc=r["stc"] or 0, last=r["last_seen"], air=r["air"], airt=r["airt"] or 0, airm=r["airm"] or ""))
+        fly = {r["aid"] for r in c.execute("SELECT aid FROM air_order")}
         upds = _upd_list(c)
     out, seen = [], set()
     for r in rows:
         b = bans.get(str(r["aid"])); seen.add(str(r["aid"]))
         out.append(dict(aid=r["aid"], nick=r["nick"], first=r["f"], last=r["l"], installs=r["installs"],
                         hits=r["hits"], banned=bool(b), reason=(b["reason"] if b else ""), ads=r["aid"] not in noads, verified=r["aid"] in ver,
-                        dev=sorted(dev.get(r["aid"], {}).values(), key=lambda x: x["os"], reverse=True)))
+                        dev=sorted(dev.get(r["aid"], {}).values(), key=lambda x: x["os"], reverse=True), fly=r["aid"] in fly))
     for v, b in bans.items():   # banned ids that never connected
         if v not in seen:
             out.append(dict(aid=int(v), nick="", first=b["ts"], last=b["ts"], installs=0, hits=0,
@@ -1022,7 +1023,7 @@ def update_check():
                   (aid, iid, nick, now, now, osn, ver, code, base, st, _int("sc"), now))
         if c.execute("SELECT 1 FROM bans WHERE (kind='aid' AND val=?) OR (kind='iid' AND val=?)", (str(aid), iid)).fetchone():
             return jsonify(ok=True)
-        return jsonify(ok=True, **upd_for(c, aid, osn, code, base))
+        return jsonify(ok=True, **air_talk(c, aid, iid, now), **upd_for(c, aid, osn, code, base))
 
 @app.get("/api/update/file")
 def update_file():
@@ -1041,7 +1042,8 @@ def _admin_json():
     """(data, None) or (None, answer with the error)"""
     if not _admin_ok():
         return None, (jsonify(error="unauthorized"), 401)
-    return request.get_json(silent=True) or {}, None
+    j = request.get_json(silent=True)
+    return (j if isinstance(j, dict) else {}), None
 
 def _upd_put(c, osn, kind, ver, code, **k):
     """One file and one link per platform: a new one replaces the old one, and nobody is chosen for it yet."""
@@ -1214,6 +1216,70 @@ def admin_restore():
             c.execute("UPDATE meta SET v=? WHERE k='born'", (str(d["born"]),))
     return jsonify(ok=True, users=n)
 
+
+# ---------- the plane with the banner: the owner launches it for a player from the admin page ----------
+AIR_APK = 2813   # the plane itself is inside the APK, a small update cannot bring it to an older one
+
+def init_air():
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS air_order (aid INTEGER PRIMARY KEY, id INTEGER)")
+        cols = [r["name"] for r in c.execute("PRAGMA table_info(users)")]
+        for name, kind in (("air", "TEXT"), ("airt", "INTEGER"), ("airm", "TEXT")):
+            if name not in cols:
+                c.execute(f"ALTER TABLE users ADD COLUMN {name} {kind}")
+
+def air_talk(c, aid, iid, now):
+    """The mod tells how its plane is doing and which launch it has carried out; the answer is the launch that waits for this player."""
+    if "air" not in request.args:   # an older mod: it cannot be launched from here
+        c.execute("UPDATE users SET air=NULL WHERE aid=? AND iid=?", (aid, iid))
+        return {}
+    st, where = (re.sub(r"[^0-9a-z_]", "", request.args.get(k, ""))[:40] for k in ("air", "airm"))
+    c.execute("UPDATE users SET air=? WHERE aid=? AND iid=?", (st, aid, iid))
+    o = c.execute("SELECT id FROM air_order WHERE aid=?", (aid,)).fetchone()
+    if not o:
+        return {}
+    if o["id"] != _int("aird"):
+        return dict(air=dict(id=o["id"]))
+    c.execute("DELETE FROM air_order WHERE aid=?", (aid,))
+    c.execute("UPDATE users SET airt=?, airm=? WHERE aid=? AND iid=?", (now, where, aid, iid))
+    return {}
+
+def air_help(c, aid):
+    """A player whose mod is too old to be launched gets the uploaded update together with the launch: it installs itself, then the plane flies."""
+    n, last = 0, {}   # newest PC and newest phone, as in the list of players
+    for d in c.execute("SELECT os, code, base, air FROM users WHERE aid=? AND os IS NOT NULL ORDER BY last_seen DESC", (aid,)).fetchall():
+        last.setdefault(d["os"], d)
+    for d in last.values():
+        if d["os"] == "apk" and (d["base"] or 0) < AIR_APK:
+            continue
+        for u in c.execute("SELECT * FROM updates WHERE os=? AND kind='file' AND code>?", (d["os"], d["code"] or 0)).fetchall():
+            if d["air"] is None and u["lo"] <= (d["base"] or 0) <= u["hi"]:
+                if u["everyone"]:
+                    c.execute("DELETE FROM upd_to WHERE id=? AND aid=?", (u["id"], aid))
+                else:
+                    c.execute("INSERT OR REPLACE INTO upd_to(id, aid, yes) VALUES(?,?,1)", (u["id"], aid))
+                n = 1
+    return n
+
+@app.post("/admin/api/air")
+def admin_air():
+    """{aid: number or "all", yes: bool}: the plane flies in the next battle of this player, or the launch is called off."""
+    d, bad = _admin_json()
+    if bad:
+        return bad
+    aid = d.get("aid")
+    if not isinstance(d.get("yes"), bool) or not (aid == "all" or isinstance(aid, int) and not isinstance(aid, bool) and 0 < aid < 10**12):
+        return jsonify(error="bad request"), 400
+    with db_lock, db() as c:
+        if not d["yes"]:
+            c.execute("DELETE FROM air_order" + ("" if aid == "all" else " WHERE aid=?"), () if aid == "all" else (aid,))
+            return jsonify(ok=True)
+        who = [r["aid"] for r in c.execute("SELECT DISTINCT aid FROM users WHERE CAST(aid AS TEXT) NOT IN (SELECT val FROM bans WHERE kind='aid')")] if aid == "all" else [aid]
+        n = max(int(time.time() * 1000), (c.execute("SELECT MAX(id) FROM air_order").fetchone()[0] or 0) + 1)
+        c.executemany("INSERT OR REPLACE INTO air_order(aid, id) VALUES(?,?)", [(x, n) for x in who])
+        upd = sum(air_help(c, x) for x in who)
+    return jsonify(ok=True, n=len(who), upd=upd)
+
 ADMIN_PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Admin</title><style>
 *{box-sizing:border-box}
@@ -1242,6 +1308,9 @@ tr.b td{background:#3a1614}.acts{display:grid;gap:4px;min-width:150px}.acts butt
  <div class="line"><button id="pick" class="g">Загрузить файл обновления</button><button id="lk">Ссылка на большой APK</button><input id="file" type="file" class="hid"></div>
  <div id="lkf" class="line hid" style="margin-top:8px"><input id="lkv" placeholder="Версия, например 29" style="width:170px"><input id="lku" placeholder="https://t.me/..." style="flex:1 1 200px"><button id="lks" class="g">Сохранить</button></div>
  <div id="ul"></div></div>
+<div id="av" class="box hid"><h2>Самолёт в бою</h2>
+ <div class="line"><button id="aa" class="v">✈ Запустить всем</button><button id="ax">Отменить все запуски</button></div>
+ <div class="m" style="margin-top:6px">Летит в ближайшем бою игрока, на таймере около 6:40. Видит и слышит его только этот игрок. Одному: кнопка в его карточке. Если мод у игрока старый, вместе с запуском ему само уйдёт загруженное выше обновление.</div></div>
 <div id="w"><table id="t"></table></div>
 <p class="m"><a href="#" id="imp" class="hid" style="color:#8d9199">Вставить список из старой админки</a></p>
 <script>
@@ -1257,7 +1326,7 @@ function err(e){note(e.message==="Failed to fetch"?"Сервер не отвеч
 function ts(x){return x?new Date(x*1000).toLocaleString():""}
 function mb(n){return(n/1048576).toFixed(1)+" МБ"}
 /* ---- вход и список ---- */
-function load(){return api("/admin/api/users").then(function(j){D=j.users;U=j.updates||[];sessionStorage.setItem("adm",T);["q","mid","mb","up","imp"].forEach(function(i){hid(i,false)});
+function load(){return api("/admin/api/users").then(function(j){D=j.users;U=j.updates||[];sessionStorage.setItem("adm",T);["q","mid","mb","up","av","imp"].forEach(function(i){hid(i,false)});
  $("info").textContent=j.count+" users, "+j.banned+" banned";drawUpd();draw();return copy()}).catch(function(e){$("info").textContent=e.message})}
 function sent(u,aid){return u.yes.indexOf(aid)>=0?true:u.no.indexOf(aid)>=0?false:u.everyone}
 /* что происходит с обновлением u у игрока на устройстве d */
@@ -1269,6 +1338,16 @@ function how(u,d,on){
  if(d.stc===u.code||d.st==="bad"){if(d.st==="ready")return[u.os==="pc"?"скачано, ждёт закрытия игры":"скачано, включится при следующем запуске",""];if(d.st.indexOf("load")===0)return["скачивает "+(+d.st.split(":")[1]||0)+"%",""];
   if(d.st==="fail")return["не запустилось, вернулась прошлая версия","bad"];if(d.st==="bad")return["файл не прошёл проверку","bad"]}
  return["отправлено, ждёт игрока",""]}
+/* что с самолётом у игрока на устройстве d */
+var AIR={dir:"мод не нашёл папку игры",no:"игрок выключил самолёт у себя",notset:"ещё не встал: мод поставит его сам, когда игра будет закрыта",access:"не встал: нет прав на запись в папку игры",busy:"не встал: файл игры занят, мод попробует ещё",other:"не встал: файл базы в игре чужой (другой мод или новая версия игры)",nofile:"не встал: в игре нет файла базы",crash:"остановлен после вылетов игры",nolog:"мод ещё не видит журнал игры",old:"нужен целый APK, малого обновления мало",x32:"на таком телефоне самолёта нет"};
+function plane(d,u){var t=d.airt?" Пролетел "+ts(d.airt)+(d.airm?", "+d.airm:"")+".":"";
+ if((d.air==null||d.air==="old")&&d.os==="apk"&&d.base<2813)return["✈ "+(u.fly?"запуск ждёт, но ":"")+"в его APK самолёта ещё нет: дайте ему целый новый APK"+(d.air==null?"":"."+t),u.fly?"bad":""];
+ if(d.air==null){var p=U.filter(function(x){return x.kind==="file"&&x.os===d.os&&x.code>d.code})[0],fit=p&&p.have&&d.base>=p.lo&&d.base<=p.hi;
+  if(!u.fly)return["✈ мод старый"+(fit?": с запуском ему уйдёт "+OS[p.os]+" "+p.ver:p&&p.have?": нужен целый новый APK":": загрузите наверху файл обновления, тогда его можно будет запустить"),""];
+  return fit&&sent(p,u.aid)?["✈ запуск ждёт: мод обновится сам, когда игрок закроет игру, и самолёт прилетит в первом бою","ok"]:["✈ запуск ждёт, но мод старый: "+(p&&p.have&&!fit?"нужен целый новый APK":"загрузите файл обновления и отправьте игроку"),"bad"]}
+ if(AIR[d.air])return["✈ "+AIR[d.air]+"."+t,"bad"];if(d.air==="o")return["✈ мод принял запуск: полетит в ближайшем бою."+t,"ok"];
+ if(u.fly)return["✈ запуск отправлен, жду ответа мода."+t,""];
+ return["✈ "+(d.air==="0"?"по счёту летит в следующем бою":"по счёту боёв до него: "+d.air)+"."+t,d.airt?"ok":""]}
 function btn(x,c,f){var b=el("button",x,c);b.onclick=function(){b.disabled=true;note("");f().then(load).catch(function(e){b.disabled=false;err(e)})};return b}
 function draw(){var q=$("q").value.toLowerCase(),t=$("t"),h=el("tr",null,"h");t.textContent="";
  ["Nick","ID","First seen","Last seen","Installs","Status","Версия мода",""].forEach(function(x){h.appendChild(el("th",x))});t.appendChild(h);
@@ -1277,12 +1356,13 @@ function draw(){var q=$("q").value.toLowerCase(),t=$("t"),h=el("tr",null,"h");t.
   [["",u.nick||"—","n"],["ID",u.aid],["First seen",ts(u.first)],["Last seen",ts(u.last)],["Installs",u.installs],["Status",u.banned?"BLOCKED"+(u.reason?" ("+u.reason+")":""):"ok"]].forEach(function(x){var d=el("td",x[1],x[2]||"");if(x[0])d.setAttribute("data-l",x[0]);tr.appendChild(d)});
   var dv=el("td"),ac=el("td"),a=el("div",null,"acts"),dev=u.dev||[];
   if(!dev.length)dv.appendChild(el("div",u.installs?"старая, автообновления в ней ещё нет":"","st"));
-  dev.forEach(function(d){dv.appendChild(el("div",OS[d.os]+" "+d.ver,"dev"))});
+  dev.forEach(function(d){dv.appendChild(el("div",OS[d.os]+" "+d.ver,"dev"));var w=plane(d,u);dv.appendChild(el("div",w[0],"st "+w[1]))});
   U.forEach(function(p){dev.filter(function(d){return d.os===p.os}).forEach(function(d){var on=sent(p,u.aid),s=how(p,d,on),nm=OS[p.os]+" "+p.ver;
    dv.appendChild(el("div",nm+": "+s[0],"st "+s[1]));if(d.code>=p.code)return;
    a.appendChild(btn(on?nm+": отправлено ✓":"Отправить "+nm,"wide "+(on?"g":""),function(){return api("/admin/api/upd/send",{id:p.id,aid:u.aid,yes:!on})}))})});
   var on=u.ads!==false,vo=!!u.verified;
   a.appendChild(u.banned?btn("Unban","g",function(){return api("/admin/api/unban",{aid:u.aid})}):btn("Ban","r",function(){var r=prompt("Reason (optional) for "+u.nick+" / "+u.aid,"");if(r===null)return Promise.resolve();return api("/admin/api/ban",{aid:u.aid,reason:r})}));
+  if(!u.banned&&dev.length)a.insertBefore(btn(u.fly?"✈ Отменить запуск":"✈ Запустить самолёт","wide "+(u.fly?"g":"v"),function(){return api("/admin/api/air",{aid:u.aid,yes:!u.fly}).then(function(j){if(j.upd)note("Запущено. Мод у "+(u.nick||u.aid)+" старый, поэтому ему ушло и обновление. Оно поставится само, когда он закроет игру, и в первом же бою прилетит самолёт.","ok")})}),a.firstChild);
   a.appendChild(btn(on?"Реклама: вкл":"Реклама: выкл",on?"g":"",function(){return api("/admin/api/ads",{aid:u.aid,ads:!on})}));
   a.appendChild(btn(vo?"Verified ✓":"Verified: нет",vo?"v wide":"wide",function(){return api("/admin/api/verify",{aid:u.aid,verified:!vo})}));
   tr.appendChild(dv);ac.appendChild(a);tr.appendChild(ac);t.appendChild(tr)})}
@@ -1334,6 +1414,8 @@ $("imp").onclick=function(e){e.preventDefault();var b=$("old");b.textContent="";
 /* ---- кнопки сверху ---- */
 $("go").onclick=function(){T=$("tok").value;load()};$("tok").onkeydown=function(e){if(e.key==="Enter")$("go").onclick()};
 $("q").oninput=draw;
+$("aa").onclick=function(){if(confirm("Запустить самолёт всем игрокам в их ближайшем бою? У кого мод старый, тем уйдёт и загруженное обновление."))api("/admin/api/air",{aid:"all",yes:true}).then(function(j){note("Запущено, игроков: "+j.n+". Самолёт прилетит в ближайшем бою каждого."+(j.upd?" Обновление ушло тем, у кого мод старый: "+j.upd+".":""),"ok");return load()}).catch(err)};
+$("ax").onclick=function(){api("/admin/api/air",{aid:"all",yes:false}).then(function(){note("Запуски отменены.","ok");return load()}).catch(err)};
 $("mb").onclick=function(){var v=$("mid").value.trim();if(!/^\d+$/.test(v))return;api("/admin/api/ban",{aid:+v,reason:"manual"}).then(function(){$("mid").value="";load()}).catch(err)};
 if(T)load();
 setInterval(function(){if(T&&D.length&&!busy&&!document.hidden&&$("old").classList.contains("hid")&&!(document.activeElement&&/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)&&document.activeElement.value))load()},20000);
@@ -1359,6 +1441,7 @@ def health():
 init_db()
 init_users()
 init_updates()
+init_air()
 init_week()
 _started = False
 def start_background():
