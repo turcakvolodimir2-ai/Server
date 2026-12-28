@@ -642,9 +642,12 @@ def admin_users():
         bans = {r["val"]: r for r in c.execute("SELECT val, reason, ts FROM bans WHERE kind='aid'")}
         noads = {r["aid"] for r in c.execute("SELECT aid FROM noads")}
         ver = {r["aid"] for r in c.execute("SELECT aid FROM verified")}
-        dev = {}   # newest PC and newest phone of every player
-        for r in c.execute("SELECT aid, os, ver, code, base, st, stc, last_seen, air, airt, airm, airb, airw FROM users WHERE os IS NOT NULL ORDER BY last_seen DESC"):
-            dev.setdefault(r["aid"], {}).setdefault(r["os"], dict(os=r["os"], ver=r["ver"], code=r["code"] or 0, base=r["base"] or 0, st=r["st"] or "", stc=r["stc"] or 0, last=r["last_seen"], air=r["air"], airt=r["airt"] or 0, airm=r["airm"] or "", airb=r["airb"] or 0, airw=r["airw"] or ""))
+        dev, seat = {}, {}   # newest PC and newest phone of every player; who uses each device now: it may be another account of the same person
+        for r in c.execute("SELECT aid, iid, nick, os, ver, code, base, st, stc, last_seen, air, airt, airm, airb, airw, airk, airl, airn FROM users WHERE os IS NOT NULL ORDER BY last_seen DESC"):
+            n = seat.setdefault((r["iid"], r["os"]), r)
+            if r["os"] not in dev.setdefault(r["aid"], {}):
+                dev[r["aid"]][r["os"]] = dict(os=n["os"], ver=n["ver"], code=n["code"] or 0, base=n["base"] or 0, st=n["st"] or "", stc=n["stc"] or 0, last=n["last_seen"], air=n["air"], airt=r["airt"] or 0, airm=r["airm"] or "", airb=n["airb"] or 0, airw=n["airw"] or "",
+                                              airk=n["airk"] or 0, airl=n["airl"] or 0, airn=n["airn"] or "", alt="" if n["aid"] == r["aid"] else n["nick"] or str(n["aid"]))
         fly = {r["aid"]: r for r in c.execute("SELECT aid, plan, id FROM air_order WHERE id>=?", (int((time.time() - AIR_KEEP) * 1000),))}
         upds = _upd_list(c)
     out, seen = [], set()
@@ -652,7 +655,7 @@ def admin_users():
         b = bans.get(str(r["aid"])); seen.add(str(r["aid"]))
         out.append(dict(aid=r["aid"], nick=r["nick"], first=r["f"], last=r["l"], installs=r["installs"],
                         hits=r["hits"], banned=bool(b), reason=(b["reason"] if b else ""), ads=r["aid"] not in noads, verified=r["aid"] in ver,
-                        dev=sorted(dev.get(r["aid"], {}).values(), key=lambda x: x["os"], reverse=True), fly=(fly[r["aid"]]["plan"] or "0") if r["aid"] in fly else "", till=fly[r["aid"]]["id"] // 1000 + AIR_KEEP if r["aid"] in fly else 0))
+                        dev=sorted(dev.get(r["aid"], {}).values(), key=lambda x: x["os"], reverse=True), fly=(fly[r["aid"]]["plan"] or "0") if r["aid"] in fly else "", fid=fly[r["aid"]]["id"] if r["aid"] in fly else 0, till=fly[r["aid"]]["id"] // 1000 + AIR_KEEP if r["aid"] in fly else 0))
     for v, b in bans.items():   # banned ids that never connected
         if v not in seen:
             out.append(dict(aid=int(v), nick="", first=b["ts"], last=b["ts"], installs=0, hits=0,
@@ -1222,6 +1225,7 @@ def admin_restore():
 # The phone does the same since 28.17 (the plane itself came with the APK 28.13). Older PC mods know nothing about the plan and fly one plane in the next battle.
 AIR_PLAN = re.compile(r"[0-8]{1,5}")   # one digit for a plane: 0..7 the direction, 8 a circle (air.js, paths)
 AIR_WORDS = 12305   # the first PC version that can write the owner's text on the banner instead of the usual one
+AIR_PC = 12307      # older PC mods also fly on their own and do not notice a battle the player came back to: they get the update with the first launch
 AIR_LONG = 60       # the longest text; the mod itself puts up to 32 letters of it on the banner
 AIR_APK = 2813   # the plane itself is inside the APK, a small update cannot bring it to an older one
 AIR_LIVE_APK = 2817   # the first phone version that flies right in the battle; an older one gets no launches, because its plane would come much later and as if by itself
@@ -1230,7 +1234,7 @@ AIR_KEEP = 3600     # a launch waits for a battle this many seconds, then it is 
 def init_air():
     with db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS air_order (aid INTEGER PRIMARY KEY, id INTEGER)")
-        for table, name, kind in (("users", "air", "TEXT"), ("users", "airt", "INTEGER"), ("users", "airm", "TEXT"), ("users", "airb", "INTEGER"), ("users", "airw", "TEXT"), ("air_order", "plan", "TEXT"), ("air_order", "words", "TEXT")):
+        for table, name, kind in (("users", "air", "TEXT"), ("users", "airt", "INTEGER"), ("users", "airm", "TEXT"), ("users", "airb", "INTEGER"), ("users", "airw", "TEXT"), ("users", "airg", "INTEGER"), ("users", "airk", "INTEGER"), ("users", "airl", "INTEGER"), ("users", "airn", "TEXT"), ("air_order", "plan", "TEXT"), ("air_order", "words", "TEXT")):
             if name not in [r["name"] for r in c.execute(f"PRAGMA table_info({table})")]:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
@@ -1247,6 +1251,17 @@ def air_drop(c, now):
     """Launches that have found no battle in time are over. The number of a launch is the moment when the owner pressed the button, in milliseconds."""
     c.execute("DELETE FROM air_order WHERE id<?", (int((now - AIR_KEEP) * 1000),))
 
+def air_wait(c, aid, iid, osn, now):
+    """The launch that waits for this device: for the account that is playing, or for another account that was used on this very device and is not playing anywhere else now.
+    The owner launches planes for a person, and a person may have two accounts."""
+    o = c.execute("SELECT aid, id, plan, words FROM air_order WHERE aid=?", (aid,)).fetchone()
+    if o:
+        return o
+    for r in c.execute("SELECT o.aid, o.id, o.plan, o.words FROM air_order o JOIN users u ON u.aid=o.aid WHERE u.iid=? AND u.os=? AND o.aid<>? ORDER BY o.id DESC", (iid, osn, aid)).fetchall():
+        if not c.execute("SELECT 1 FROM users WHERE aid=? AND iid<>? AND last_seen>?", (r["aid"], iid, now - 180)).fetchone():
+            return r
+    return None
+
 def air_talk(c, aid, iid, now, osn="pc", code=AIR_WORDS):
     """The mod tells how its plane is doing and which launch it has carried out; the answer is the launch that waits for this player."""
     if "air" not in request.args:   # an older mod: it cannot be launched from here
@@ -1255,16 +1270,20 @@ def air_talk(c, aid, iid, now, osn="pc", code=AIR_WORDS):
     st, where, at, bt = (re.sub(r"[^0-9a-z_]", "", request.args.get(k, ""))[:40] for k in ("air", "airm", "airw", "airb"))
     # the battle the player is in: 0 no battle, -1 it is loading, otherwise when it began
     began = -1 if bt == "l" else now - min(int(bt), 7200) if bt.isdigit() and len(bt) < 6 else 0
-    c.execute("UPDATE users SET air=?, airb=?, airw=? WHERE aid=? AND iid=?", (st, began, at if began else "", aid, iid))
+    # airg: the launch this device was given; airk: the launch it has confirmed. Without this the admin page would take yesterday's "accepted" for an answer to today's launch
+    was = c.execute("SELECT airg FROM users WHERE iid=? AND os=? ORDER BY last_seen DESC, airg DESC", (iid, osn)).fetchone()
+    took = was["airg"] or 0 if was and re.fullmatch(r"o|f|w\d*", st) else 0
+    c.execute("UPDATE users SET air=?, airb=?, airw=?, airk=? WHERE aid=? AND iid=?", (st, began, at if began else "", took, aid, iid))
+    if began:
+        c.execute("UPDATE users SET airl=?, airn=CASE WHEN ?<>'' THEN ? ELSE airn END WHERE aid=? AND iid=?", (now, at, at, aid, iid))
     air_drop(c, now)
-    o = c.execute("SELECT id, plan, words FROM air_order WHERE aid=?", (aid,)).fetchone()
-    if not o or osn == "apk" and code < AIR_LIVE_APK:
-        return {}
-    if o["id"] != _int("aird"):
-        return dict(air=dict(id=o["id"], p=o["plan"] or "0", **(dict(t=json.loads(o["words"])) if o["words"] else {})))
-    c.execute("DELETE FROM air_order WHERE aid=?", (aid,))
-    c.execute("UPDATE users SET airt=?, airm=? WHERE aid=? AND iid=?", (now, where, aid, iid))
-    return {}
+    o = None if osn == "apk" and code < AIR_LIVE_APK else air_wait(c, aid, iid, osn, now)
+    if o and o["id"] == _int("aird"):
+        c.execute("DELETE FROM air_order WHERE aid=?", (o["aid"],))
+        c.execute("UPDATE users SET airt=?, airm=? WHERE iid=? AND aid IN (?,?)", (now, where, iid, aid, o["aid"]))
+        o = None
+    c.execute("UPDATE users SET airg=? WHERE iid=? AND os=?", (o["id"] if o else 0, iid, osn))
+    return dict(air=dict(id=o["id"], p=o["plan"] or "0", **(dict(t=json.loads(o["words"])) if o["words"] else {}))) if o else {}
 
 def air_help(c, aid, words):
     """A player whose mod is too old to be launched (or to show the text) gets the uploaded update together with the launch: it installs itself, then the plane flies."""
@@ -1275,7 +1294,7 @@ def air_help(c, aid, words):
         if d["os"] == "apk" and (d["base"] or 0) < AIR_APK:
             continue
         for u in c.execute("SELECT * FROM updates WHERE os=? AND kind='file' AND code>?", (d["os"], d["code"] or 0)).fetchall():
-            old = d["air"] is None or d["os"] == "apk" and (d["code"] or 0) < AIR_LIVE_APK or words and d["os"] == "pc" and (d["code"] or 0) < AIR_WORDS
+            old = d["air"] is None or d["os"] == "apk" and (d["code"] or 0) < AIR_LIVE_APK or d["os"] == "pc" and (d["code"] or 0) < AIR_PC
             if old and u["lo"] <= (d["base"] or 0) <= u["hi"]:
                 if u["everyone"]:
                     c.execute("DELETE FROM upd_to WHERE id=? AND aid=?", (u["id"], aid))
@@ -1388,7 +1407,21 @@ function fight(d){if(!d||!d.airb||NOW-d.last>45)return"";if(d.airb<0)return"за
 function live(d){return!!d&&(d.os==="pc"?d.code>=12304:d.code>=2817&&d.base>=2813)}
 function writes(d){return live(d)&&(d.os!=="pc"||d.code>=12305)}
 /* до самолёта нужен новый мод: старый ПК о запусках не знает, телефону до 28.17 их не отдаёт сервер, там самолёт прилетал бы позже и как будто сам */
-function stale(d){return d.air==null||d.os==="apk"&&d.code<2817}
+function stale(d){return d.air==null&&!live(d)||d.os==="apk"&&d.code<2817}
+/* мод подтвердил именно этот запуск. Без этого вчерашнее «принял» сходило бы за ответ на сегодняшний, хотя компьютер у игрока выключен */
+function took(d,u){return!!u.fly&&d.airk===u.fid}
+function far(d){return NOW-d.last>90} /* мод давно не на связи */
+/* когда мод последний раз видел у игрока бой: если человек играет, а боёв мод не видит, значит, играет он не там, где стоит мод */
+function seen(d){return d.airl?" Последний бой мод у него видел "+ts(d.airl)+(d.airn?", "+d.airn:"")+".":" С последнего запуска сервера мод не видел у него ни одного боя."}
+function alt(d){return d.alt?" Сейчас он играет с аккаунта "+d.alt+", самолёты прилетят туда.":""}
+/* запуск принят, но самолётов ещё нет: чего ждём */
+function wait(d,u){var b=fight(d);
+ if(far(d))return"Мод принял запуск, но сейчас "+shut(d)+", на связи был "+ts(d.last)+". Полетят, когда он зайдёт в бой."+left(u);
+ if(b&&d.airb<0)return"Мод принял запуск, у него как раз загружается бой"+(d.airw?", "+d.airw:"")+". Полетят секунд через 10 после загрузки."+left(u);
+ if(b)return"Мод принял запуск. У него "+b+", но в этом бою самолётов нет: "+(d.os==="apk"?"игра не открыла их на этой базе":"мод встал в игру уже после начала боя или пропускает один бой после вылета игры")+". Полетят в следующем."+left(u);
+ return"Мод принял запуск. Сейчас он не в бою, полетят, как только зайдёт."+left(u)+seen(d)}
+/* запуск отправлен, а мод его ещё не подтвердил */
+function asks(d,u){return far(d)?"Запуск отправлен, но мод его ещё не получил: "+shut(d)+", на связи был "+ts(d.last)+". Полетят, когда он зайдёт в бой."+left(u):"Запуск отправлен, жду ответа мода…"+left(u)}
 /* у игрока бывает и ПК, и телефон: важен тот, где он сейчас в бою, иначе последний */
 function where(u){return(u.dev||[]).filter(live).sort(function(a,b){return(fight(b)?1:0)-(fight(a)?1:0)||b.last-a.last})[0]}
 function soon(d){var m=/^w(\d+)$/.exec(d.air||"");return m?+m[1]:0} /* сколько секунд в небе ещё будут прошлые самолёты */
@@ -1402,9 +1435,9 @@ function plane(d,u){var t=d.airt?" Пролетел "+ts(d.airt)+(d.airm?", "+d.
  var num=/^\d+$/.test(d.air||"");if(stale(d)&&(u.fly||!num)){var p=U.filter(function(x){return x.kind==="file"&&x.os===d.os&&x.code>d.code})[0],fit=p&&p.have&&d.base>=p.lo&&d.base<=p.hi;
   if(!u.fly)return["✈ мод старый"+(fit?": с запуском ему уйдёт "+OS[p.os]+" "+p.ver:p&&p.have?": нужен целый новый APK":": загрузите наверху файл обновления, тогда его можно будет запустить")+(d.air==null?"":"."+t),""];
   return fit&&sent(p,u.aid)?["✈ запуск ждёт: "+(d.os==="apk"?"телефон скачает обновление в ангаре, а включится оно, когда игрок закроет игру и откроет снова. После этого полетят прямо в бою.":"мод обновится сам, когда игрок закроет игру, и самолёт прилетит в первом бою.")+left(u),"ok"]:["✈ запуск ждёт, но мод старый: "+(p&&p.have&&!fit?"нужен целый новый APK":"загрузите файл обновления и отправьте игроку"),"bad"]}
- if(AIR[d.air])return["✈ "+trouble(d)+"."+t,"bad"];if(d.air==="f")return["✈ летят прямо сейчас"+(d.airw?", "+d.airw:"")+".","ok"];if(/^w/.test(d.air))return["✈ мод принял запуск, "+(soon(d)>6?"полетят через "+soon(d)+" с, когда улетят прошлые.":"сейчас полетят."),"ok"];
- if(d.air==="o")return["✈ мод принял запуск: "+(live(d)?"полетят, как только он зайдёт в бой.":"полетит в ближайшем бою.")+left(u)+t,"ok"];
- if(u.fly)return["✈ запуск отправлен, жду ответа мода."+left(u)+t,""];var b=live(d)?fight(d):"";
+ if(AIR[d.air])return["✈ "+trouble(d)+"."+t,"bad"];if(took(d,u)&&live(d)&&!far(d)){if(d.air==="f")return["✈ летят прямо сейчас"+(d.airw?", "+d.airw:"")+"."+alt(d),"ok"];if(/^w/.test(d.air))return["✈ мод принял запуск, "+(soon(d)>6?"полетят через "+soon(d)+" с, когда улетят прошлые.":"сейчас полетят.")+alt(d),"ok"]}
+ if(took(d,u))return["✈ "+(live(d)?wait(d,u)+alt(d):"Мод принял запуск: полетит в ближайшем бою."+left(u))+t,far(d)?"":"ok"];
+ if(u.fly)return["✈ "+asks(d,u)+alt(d)+t,""];var b=live(d)?fight(d):"";
  if(!num)return["✈ "+(b?b+". ":"")+"Самолёт ждёт вашего запуска."+t,b||d.airt?"ok":""];
  /* до ПК 1.23.7 и телефона 28.16 мод выпускал самолёт сам, раз в пять боёв */
  return["✈ "+(b?b+". ":"")+"Мод старый: самолёт ещё летает сам, "+(d.air==="0"?"следующий раз в ближайшем бою":"боёв до него: "+d.air)+". Обновите мод, и он полетит только по вашему запуску."+t,"bad"]}
@@ -1506,14 +1539,15 @@ function flSay(){if(!FA)return;var x="",c="",u=FA==="all"?null:who(FA),d,b;
  else{d=where(u);b=fight(d);hid("fk",!u.fly);
   if(!d){d=(u.dev||[])[0];x=plane(d,u)[0].slice(2)+(d.os==="pc"?" Здесь работает только один самолёт в следующем бою: сколько и куда, понимает мод ПК с версии 1.23.4.":"")}
   else if(AIR[d.air]){x=trouble(d);c="bad"}
-  else if(d.air==="f"){x="Летят прямо сейчас"+(d.airw?", "+d.airw:"")+".";c="ok"}else if(/^w/.test(d.air)){x=soon(d)>6?"Мод принял запуск. В небе ещё прошлые самолёты, эти полетят примерно через "+soon(d)+" с.":"Мод принял запуск, сейчас полетят.";c="ok"}else if(d.air==="o"){x="Мод принял запуск. Полетят, как только он зайдёт в бой."+left(u);c="ok"}
-  else if(u.fly){x="Запуск отправлен, жду ответа мода"+(NOW-d.last>90?": "+shut(d)+", был "+ts(d.last)+".":"…")}
+  else if(took(d,u)&&d.air==="f"&&!far(d)){x="Летят прямо сейчас"+(d.airw?", "+d.airw:"")+".";c="ok"}else if(took(d,u)&&/^w/.test(d.air)&&!far(d)){x=soon(d)>6?"Мод принял запуск. В небе ещё прошлые самолёты, эти полетят примерно через "+soon(d)+" с.":"Мод принял запуск, сейчас полетят.";c="ok"}else if(took(d,u)){x=wait(d,u);c=far(d)?"":"ok"}
+  else if(u.fly)x=asks(d,u);
   else if(b){x="Сейчас "+b+". Нажмите, и через 5–15 секунд полетят.";c="ok"}
-  else x=NOW-d.last>90?"Сейчас "+shut(d)+", был "+ts(d.last)+". Полетят, когда он зайдёт в бой: запуск ждёт час.":"Сейчас он не в бою. Полетят, как только зайдёт: запуск ждёт час.";
+  else x=(far(d)?"Сейчас "+shut(d)+", на связи был "+ts(d.last)+". Полетят, когда он зайдёт в бой: запуск ждёт час.":"Сейчас он не в бою. Полетят, как только зайдёт: запуск ждёт час.")+seen(d);
+  x+=alt(d);
   if(live(d)&&!writes(d)&&flWords())x+=" Надписи покажет мод с версии 1.23.5: вместе с запуском ему уйдёт и загруженное обновление.";
   if(!u.fly&&d&&d.airt&&live(d))x+=" Прошлый запуск долетел: "+ts(d.airt)+(d.airm?", "+d.airm:"")+"."}
  $("fs").textContent=x;$("fs").className="st "+c}
-function shut(d){return d.os==="apk"?"игра на телефоне у него закрыта":"программа у него закрыта"}
+function shut(d){return d.os==="apk"?"игра на телефоне у него закрыта":"мод у него не на связи (программа BlitzSession закрыта или нет интернета)"}
 function flWords(){return FT.slice(0,FP.length).some(function(t){return t.trim()})}
 $("fx").onclick=flClose;$("fl").onclick=function(e){if(e.target===this)flClose()};
 $("fg").onclick=function(){var g=this;if(FA==="all"&&!confirm("Запустить всем игрокам, самолётов: "+FP.length+"? Кто за час не зайдёт в бой, у того не полетят. У кого мод старый, тем уйдёт и загруженное обновление."))return;g.disabled=true;note("");
