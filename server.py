@@ -645,14 +645,14 @@ def admin_users():
         dev = {}   # newest PC and newest phone of every player
         for r in c.execute("SELECT aid, os, ver, code, base, st, stc, last_seen, air, airt, airm, airb, airw FROM users WHERE os IS NOT NULL ORDER BY last_seen DESC"):
             dev.setdefault(r["aid"], {}).setdefault(r["os"], dict(os=r["os"], ver=r["ver"], code=r["code"] or 0, base=r["base"] or 0, st=r["st"] or "", stc=r["stc"] or 0, last=r["last_seen"], air=r["air"], airt=r["airt"] or 0, airm=r["airm"] or "", airb=r["airb"] or 0, airw=r["airw"] or ""))
-        fly = {r["aid"]: r["plan"] or "0" for r in c.execute("SELECT aid, plan FROM air_order")}
+        fly = {r["aid"]: r for r in c.execute("SELECT aid, plan, id FROM air_order WHERE id>=?", (int((time.time() - AIR_KEEP) * 1000),))}
         upds = _upd_list(c)
     out, seen = [], set()
     for r in rows:
         b = bans.get(str(r["aid"])); seen.add(str(r["aid"]))
         out.append(dict(aid=r["aid"], nick=r["nick"], first=r["f"], last=r["l"], installs=r["installs"],
                         hits=r["hits"], banned=bool(b), reason=(b["reason"] if b else ""), ads=r["aid"] not in noads, verified=r["aid"] in ver,
-                        dev=sorted(dev.get(r["aid"], {}).values(), key=lambda x: x["os"], reverse=True), fly=fly.get(r["aid"], "")))
+                        dev=sorted(dev.get(r["aid"], {}).values(), key=lambda x: x["os"], reverse=True), fly=(fly[r["aid"]]["plan"] or "0") if r["aid"] in fly else "", till=fly[r["aid"]]["id"] // 1000 + AIR_KEEP if r["aid"] in fly else 0))
     for v, b in bans.items():   # banned ids that never connected
         if v not in seen:
             out.append(dict(aid=int(v), nick="", first=b["ts"], last=b["ts"], installs=0, hits=0,
@@ -1224,6 +1224,7 @@ AIR_PLAN = re.compile(r"[0-8]{1,5}")   # one digit for a plane: 0..7 the directi
 AIR_WORDS = 12305   # the first PC version that can write the owner's text on the banner instead of the usual one
 AIR_LONG = 60       # the longest text; the mod itself puts up to 32 letters of it on the banner
 AIR_APK = 2813   # the plane itself is inside the APK, a small update cannot bring it to an older one
+AIR_KEEP = 3600     # a launch waits for a battle this many seconds, then it is over: what was launched yesterday must not fly today
 
 def init_air():
     with db() as c:
@@ -1241,6 +1242,10 @@ def air_words(v):
     out = [" ".join("".join(ch if ch.isprintable() else " " for ch in x).split())[:AIR_LONG] for x in v]
     return out if any(out) else []
 
+def air_drop(c, now):
+    """Launches that have found no battle in time are over. The number of a launch is the moment when the owner pressed the button, in milliseconds."""
+    c.execute("DELETE FROM air_order WHERE id<?", (int((now - AIR_KEEP) * 1000),))
+
 def air_talk(c, aid, iid, now):
     """The mod tells how its plane is doing and which launch it has carried out; the answer is the launch that waits for this player."""
     if "air" not in request.args:   # an older mod: it cannot be launched from here
@@ -1250,6 +1255,7 @@ def air_talk(c, aid, iid, now):
     # the battle the player is in: 0 no battle, -1 it is loading, otherwise when it began
     began = -1 if bt == "l" else now - min(int(bt), 7200) if bt.isdigit() and len(bt) < 6 else 0
     c.execute("UPDATE users SET air=?, airb=?, airw=? WHERE aid=? AND iid=?", (st, began, at if began else "", aid, iid))
+    air_drop(c, now)
     o = c.execute("SELECT id, plan, words FROM air_order WHERE aid=?", (aid,)).fetchone()
     if not o:
         return {}
@@ -1279,7 +1285,7 @@ def air_help(c, aid, words):
 
 @app.post("/admin/api/air")
 def admin_air():
-    """{aid: number or "all", yes: bool, p: plan, t: texts}: the planes fly in the battle of this player, now or in the next one; or the launch is called off."""
+    """{aid: number or "all", yes: bool, p: plan, t: texts}: the planes fly in the battle of this player, now or in the next one within AIR_KEEP; or the launch is called off."""
     d, bad = _admin_json()
     if bad:
         return bad
@@ -1341,7 +1347,7 @@ tr.b td{background:#3a1614}.acts{display:grid;gap:4px;min-width:150px}.acts butt
  <div id="ul"></div></div>
 <div id="av" class="box hid"><h2>Самолёты в бою</h2>
  <div class="line"><button id="aa" class="v">✈ Самолёты всем</button><button id="ax">Отменить все запуски</button></div>
- <div class="m" style="margin-top:6px">Выбираете, сколько самолётов, куда каждый и что написано на полотне, и они летят прямо в бою, который идёт у игрока. Не в бою: полетят, когда зайдёт. Видит и слышит их только этот игрок. Одному: кнопка в его карточке. Прямо в бою работает на ПК с версии 1.23.4, надписи с 1.23.5, на телефоне пока один обычный самолёт в следующем бою. Если мод у игрока старый, вместе с запуском ему само уйдёт загруженное выше обновление.</div></div>
+ <div class="m" style="margin-top:6px">Выбираете, сколько самолётов, куда каждый и что написано на полотне, и они летят прямо в бою, который идёт у игрока. Не в бою: полетят, когда зайдёт, запуск ждёт его час, потом сгорает. Сами самолёты не летают никогда. Видит и слышит их только этот игрок. Одному: кнопка в его карточке. Прямо в бою работает на ПК с версии 1.23.4, надписи с 1.23.5, на телефоне пока один обычный самолёт в следующем бою. Если мод у игрока старый, вместе с запуском ему само уйдёт загруженное выше обновление.</div></div>
 <div id="w"><table id="t"></table></div>
 <div id="fl" class="hid"><div id="fb"><div class="line" style="justify-content:space-between;flex-wrap:nowrap"><h2 id="fn"></h2><button id="fx">Закрыть</button></div>
  <div id="fs" class="st"></div><svg id="fm" viewBox="0 0 240 240"></svg>
@@ -1381,17 +1387,21 @@ function fight(d){if(!d||!d.airb||NOW-d.last>45)return"";if(d.airb<0)return"за
 function live(d){return!!d&&d.os==="pc"&&d.code>=12304}
 function writes(d){return live(d)&&d.code>=12305}
 function soon(d){var m=/^w(\d+)$/.exec(d.air||"");return m?+m[1]:0} /* сколько секунд в небе ещё будут прошлые самолёты */
+/* сколько минут запуск ещё ждёт боя */
+function left(u){return u.till>NOW?" Ждёт ещё "+Math.ceil((u.till-NOW)/60)+" мин.":""}
 /* что с самолётом у игрока на устройстве d */
-var AIR={dir:"мод не нашёл папку игры",no:"игрок выключил самолёт у себя",notset:"ещё не встал: мод поставит его сам, когда игра будет закрыта",access:"не встал: нет прав на запись в папку игры",busy:"не встал: файл игры занят, мод попробует ещё",other:"не встал: файл базы в игре чужой (другой мод или новая версия игры)",nofile:"не встал: в игре нет файла базы",crash:"остановлен после вылетов игры",nolog:"мод ещё не видит журнал игры",old:"нужен целый APK, малого обновления мало",x32:"на таком телефоне самолёта нет"};
+var AIR={dir:"мод не нашёл папку игры",no:"игрок выключил самолёт у себя",notset:"ещё не встал: встанет сам, когда игру закроют хотя бы на 20 секунд",access:"не встал: нет прав на запись в папку игры",busy:"не встал: файл игры занят, мод попробует ещё",other:"не встал: файл базы в игре чужой (другой мод или новая версия игры)",nofile:"не встал: в игре нет файла базы",crash:"остановлен после вылетов игры",nolog:"мод ещё не видит журнал игры",old:"нужен целый APK, малого обновления мало",x32:"на таком телефоне самолёта нет"};
 function plane(d,u){var t=d.airt?" Пролетел "+ts(d.airt)+(d.airm?", "+d.airm:"")+".":"";
  if((d.air==null||d.air==="old")&&d.os==="apk"&&d.base<2813)return["✈ "+(u.fly?"запуск ждёт, но ":"")+"в его APK самолёта ещё нет: дайте ему целый новый APK"+(d.air==null?"":"."+t),u.fly?"bad":""];
  if(d.air==null){var p=U.filter(function(x){return x.kind==="file"&&x.os===d.os&&x.code>d.code})[0],fit=p&&p.have&&d.base>=p.lo&&d.base<=p.hi;
   if(!u.fly)return["✈ мод старый"+(fit?": с запуском ему уйдёт "+OS[p.os]+" "+p.ver:p&&p.have?": нужен целый новый APK":": загрузите наверху файл обновления, тогда его можно будет запустить"),""];
-  return fit&&sent(p,u.aid)?["✈ запуск ждёт: мод обновится сам, когда игрок закроет игру, и самолёт прилетит в первом бою","ok"]:["✈ запуск ждёт, но мод старый: "+(p&&p.have&&!fit?"нужен целый новый APK":"загрузите файл обновления и отправьте игроку"),"bad"]}
+  return fit&&sent(p,u.aid)?["✈ запуск ждёт: мод обновится сам, когда игрок закроет игру, и самолёт прилетит в первом бою."+left(u),"ok"]:["✈ запуск ждёт, но мод старый: "+(p&&p.have&&!fit?"нужен целый новый APK":"загрузите файл обновления и отправьте игроку"),"bad"]}
  if(AIR[d.air])return["✈ "+AIR[d.air]+"."+t,"bad"];if(d.air==="f")return["✈ летят прямо сейчас"+(d.airw?", "+d.airw:"")+".","ok"];if(/^w/.test(d.air))return["✈ мод принял запуск, "+(soon(d)>6?"полетят через "+soon(d)+" с, когда улетят прошлые.":"сейчас полетят."),"ok"];
- if(d.air==="o")return["✈ мод принял запуск: "+(live(d)?"полетят, как только он зайдёт в бой.":"полетит в ближайшем бою.")+t,"ok"];
- if(u.fly)return["✈ запуск отправлен, жду ответа мода."+t,""];var b=live(d)?fight(d):"";
- return["✈ "+(b?b+". ":"")+(d.air==="0"?"По счёту летит в следующем бою":"По счёту боёв до самолёта: "+d.air)+"."+t,b||d.airt?"ok":""]}
+ if(d.air==="o")return["✈ мод принял запуск: "+(live(d)?"полетят, как только он зайдёт в бой.":"полетит в ближайшем бою.")+left(u)+t,"ok"];
+ if(u.fly)return["✈ запуск отправлен, жду ответа мода."+left(u)+t,""];var b=live(d)?fight(d):"";
+ if(!/^\d+$/.test(d.air))return["✈ "+(b?b+". ":"")+"Самолёт ждёт вашего запуска."+t,b||d.airt?"ok":""];
+ /* до ПК 1.23.7 и телефона 28.16 мод выпускал самолёт сам, раз в пять боёв */
+ return["✈ "+(b?b+". ":"")+"Мод старый: самолёт ещё летает сам, "+(d.air==="0"?"следующий раз в ближайшем бою":"боёв до него: "+d.air)+". Обновите мод, и он полетит только по вашему запуску."+t,"bad"]}
 function btn(x,c,f){var b=el("button",x,c);b.onclick=function(){b.disabled=true;note("");f().then(load).catch(function(e){b.disabled=false;err(e)})};return b}
 function draw(){var q=$("q").value.toLowerCase(),t=$("t"),h=el("tr",null,"h");t.textContent="";
  ["Nick","ID","First seen","Last seen","Installs","Status","Версия мода",""].forEach(function(x){h.appendChild(el("th",x))});t.appendChild(h);
@@ -1486,20 +1496,20 @@ function flMap(){var h='<rect x="1" y="1" width="238" height="238" rx="14" fill=
 function pic(x,y,a,b,c,n){var d=Math.atan2(b,a)*180/Math.PI+90;return'<g transform="translate('+x.toFixed(1)+' '+y.toFixed(1)+')"><g transform="rotate('+d.toFixed(0)+')"><path d="M0-15C2.4-12 2.6-8 2.6-4L15 2v3.4L2.6 3 2 10l4.4 3v2.4L0 14l-6.4 1.4V13L-2 10-2.6 3-15 5.4V2L-2.6-4C-2.6-8-2.4-12 0-15z" fill="'+c+'" stroke="#14161b" stroke-width="1"/></g><circle r="6.5" fill="#14161b"/><text y="3.6" font-size="10" font-weight="700" text-anchor="middle" fill="'+c+'">'+n+'</text></g>'}
 /* что будет, если нажать сейчас, и что уже происходит */
 function flSay(){if(!FA)return;var x="",c="",u=FA==="all"?null:who(FA),d,b;
- if(!u){var n=0,m=0;D.forEach(function(q){if(q.banned)return;(q.dev||[]).filter(live).slice(0,1).forEach(function(z){m++;if(fight(z))n++})});x="Мод с запуском прямо в бою стоит у игроков: "+m+", сейчас в бою: "+n+". У остальных прилетит один самолёт в следующем бою.";hid("fk",!D.some(function(q){return q.fly}))}
+ if(!u){var n=0,m=0;D.forEach(function(q){if(q.banned)return;(q.dev||[]).filter(live).slice(0,1).forEach(function(z){m++;if(fight(z))n++})});x="Мод с запуском прямо в бою стоит у игроков: "+m+", сейчас в бою: "+n+". Остальным прилетит, когда они зайдут в бой: запуск ждёт их час, потом сгорает.";hid("fk",!D.some(function(q){return q.fly}))}
  else{d=(u.dev||[]).filter(live)[0];b=fight(d);hid("fk",!u.fly);
   if(!d){d=(u.dev||[])[0];x=plane(d,u)[0].slice(2)+" Здесь работает только один самолёт в следующем бою: сколько и куда, понимает мод ПК с версии 1.23.4."}
   else if(AIR[d.air]){x=AIR[d.air];c="bad"}
-  else if(d.air==="f"){x="Летят прямо сейчас"+(d.airw?", "+d.airw:"")+".";c="ok"}else if(/^w/.test(d.air)){x=soon(d)>6?"Мод принял запуск. В небе ещё прошлые самолёты, эти полетят примерно через "+soon(d)+" с.":"Мод принял запуск, сейчас полетят.";c="ok"}else if(d.air==="o"){x="Мод принял запуск. Полетят, как только он зайдёт в бой.";c="ok"}
+  else if(d.air==="f"){x="Летят прямо сейчас"+(d.airw?", "+d.airw:"")+".";c="ok"}else if(/^w/.test(d.air)){x=soon(d)>6?"Мод принял запуск. В небе ещё прошлые самолёты, эти полетят примерно через "+soon(d)+" с.":"Мод принял запуск, сейчас полетят.";c="ok"}else if(d.air==="o"){x="Мод принял запуск. Полетят, как только он зайдёт в бой."+left(u);c="ok"}
   else if(u.fly){x="Запуск отправлен, жду ответа мода"+(NOW-d.last>90?": программа у него сейчас закрыта, был "+ts(d.last)+".":"…")}
   else if(b){x="Сейчас "+b+". Нажмите, и через 5–15 секунд полетят.";c="ok"}
-  else x=NOW-d.last>90?"Программа у него сейчас закрыта, был "+ts(d.last)+". Полетят, когда он зайдёт в бой.":"Сейчас он не в бою. Полетят, как только зайдёт.";
+  else x=NOW-d.last>90?"Программа у него сейчас закрыта, был "+ts(d.last)+". Полетят, когда он зайдёт в бой: запуск ждёт час.":"Сейчас он не в бою. Полетят, как только зайдёт: запуск ждёт час.";
   if(live(d)&&!writes(d)&&flWords())x+=" Надписи покажет мод с версии 1.23.5: вместе с запуском ему уйдёт и загруженное обновление.";
   if(!u.fly&&d&&d.airt&&live(d))x+=" Прошлый запуск долетел: "+ts(d.airt)+(d.airm?", "+d.airm:"")+"."}
  $("fs").textContent=x;$("fs").className="st "+c}
 function flWords(){return FT.slice(0,FP.length).some(function(t){return t.trim()})}
 $("fx").onclick=flClose;$("fl").onclick=function(e){if(e.target===this)flClose()};
-$("fg").onclick=function(){var g=this;if(FA==="all"&&!confirm("Запустить всем игрокам, самолётов: "+FP.length+"? У кого мод старый, тем уйдёт и загруженное обновление."))return;g.disabled=true;note("");
+$("fg").onclick=function(){var g=this;if(FA==="all"&&!confirm("Запустить всем игрокам, самолётов: "+FP.length+"? Кто за час не зайдёт в бой, у того не полетят. У кого мод старый, тем уйдёт и загруженное обновление."))return;g.disabled=true;note("");
  api("/admin/api/air",{aid:FA,yes:true,p:FP,t:FT.slice(0,FP.length)}).then(function(j){if(FA==="all")note("Запущено, игроков: "+j.n+"."+(j.upd?" Обновление ушло тем, у кого мод старый: "+j.upd+".":""),"ok");else if(j.upd)note("Запущено. Мод у него старый, поэтому ему ушло и обновление: поставится само, когда он закроет игру.","ok");return load()}).catch(function(e){$("fs").textContent=e.message;$("fs").className="st bad"}).then(function(){setTimeout(function(){g.disabled=false},2500)})}; /* двойное нажатие запустило бы вторую волну */
 $("fk").onclick=function(){var g=this;g.disabled=true;api("/admin/api/air",{aid:FA,yes:false}).then(load).catch(function(e){$("fs").textContent=e.message;$("fs").className="st bad"}).then(function(){g.disabled=false})};
 /* ---- обновления ---- */
