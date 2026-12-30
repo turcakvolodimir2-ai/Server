@@ -643,11 +643,11 @@ def admin_users():
         noads = {r["aid"] for r in c.execute("SELECT aid FROM noads")}
         ver = {r["aid"] for r in c.execute("SELECT aid FROM verified")}
         dev, seat = {}, {}   # newest PC and newest phone of every player; who uses each device now: it may be another account of the same person
-        for r in c.execute("SELECT aid, iid, nick, os, ver, code, base, st, stc, last_seen, air, airt, airm, airb, airw, airk, airl, airn, mail, heli, helik, helit FROM users WHERE os IS NOT NULL ORDER BY last_seen DESC"):
+        for r in c.execute("SELECT aid, iid, nick, os, ver, code, base, st, stc, last_seen, air, airt, airm, airb, airw, airk, airl, airn, mail, heli, helik, helit, ui, uim FROM users WHERE os IS NOT NULL ORDER BY last_seen DESC"):
             n = seat.setdefault((r["iid"], r["os"]), r)
             if r["os"] not in dev.setdefault(r["aid"], {}):
                 dev[r["aid"]][r["os"]] = dict(os=n["os"], ver=n["ver"], code=n["code"] or 0, base=n["base"] or 0, st=n["st"] or "", stc=n["stc"] or 0, last=n["last_seen"], air=n["air"], airt=r["airt"] or 0, airm=r["airm"] or "", airb=n["airb"] or 0, airw=n["airw"] or "",
-                                              airk=n["airk"] or 0, airl=n["airl"] or 0, airn=n["airn"] or "", mail=n["mail"], heli=n["heli"], helik=n["helik"] or 0, helit=r["helit"] or 0, alt="" if n["aid"] == r["aid"] else n["nick"] or str(n["aid"]))
+                                              airk=n["airk"] or 0, airl=n["airl"] or 0, airn=n["airn"] or "", mail=n["mail"], ui=n["ui"] or "", uim=n["uim"] or "", heli=n["heli"], helik=n["helik"] or 0, helit=r["helit"] or 0, alt="" if n["aid"] == r["aid"] else n["nick"] or str(n["aid"]))
         fly = {r["aid"]: r for r in c.execute("SELECT aid, plan, id FROM air_order WHERE id>=?", (int((time.time() - AIR_KEEP) * 1000),))}
         hel = {r["aid"]: r["id"] for r in c.execute("SELECT aid, id FROM heli_order WHERE id>=?", (int((time.time() - AIR_KEEP) * 1000),))}
         upds, mails, pults = _upd_list(c), mail_map(c), pult_map(c)
@@ -1381,11 +1381,15 @@ def init_mail():
         c.execute("CREATE TABLE IF NOT EXISTS mail_hide (aid INTEGER PRIMARY KEY, yes INTEGER, own INTEGER, ts INTEGER)")   # own=0: this server lost its data and learned the choice back from the mod
         if "mail" not in [r["name"] for r in c.execute("PRAGMA table_info(users)")]:
             c.execute("ALTER TABLE users ADD COLUMN mail TEXT")
+        for name in ("ui", "uim"):   # how the button and the window of the statistics are doing (PC 1.31.0): see uiSay in admin.html
+            if name not in [r["name"] for r in c.execute("PRAGMA table_info(users)")]:
+                c.execute(f"ALTER TABLE users ADD COLUMN {name} TEXT")
 
 def mail_talk(c, aid, iid, now):
     """The mod tells whether the e-mail is hidden in its game: 0 no, 1 yes, w yes but the game has to be restarted, a/b/x/n it does not work out.
     The answer is the owner's choice. Nothing is known about this computer: no answer, and the mod leaves everything as it is."""
     st = re.sub(r"[^01wabxn]", "", request.args.get("mail", ""))[:1] or None
+    c.execute("UPDATE users SET ui=?, uim=? WHERE aid=? AND iid=?", (re.sub(r"[^a-zA-Z0-9.-]", "", request.args.get("ui", ""))[:80], re.sub(r"[^\w .:()'-]", " ", request.args.get("uim", ""))[:90], aid, iid))
     c.execute("UPDATE users SET mail=? WHERE aid=? AND iid=?", (st, aid, iid))
     if st is None:
         return {}
@@ -1695,7 +1699,7 @@ tr.b td{background:#3a1614}.acts{display:grid;gap:4px;min-width:150px}.acts butt
  <div id="ul"></div></div>
 <div id="av" class="box hid"><h2>Самолёты в бою</h2>
  <div class="line"><button id="aa" class="v">✈ Самолёты всем</button><button id="ax">Отменить все запуски</button></div>
- <div class="m" style="margin-top:6px">С версии ПК 1.26.0 за респом игрока в каждом бою стоит аэродром с пятью А-10. Выбираете, сколько самолётов, какой каждый (А-10, кукурузник или бочка с пилотом, с версии 1.27.0), куда он летит, какое у него полотно (огонь или флаг Украины) и что на нём написано: они разгоняются и взлетают прямо в бою, который идёт у игрока, пролетают с полотном, а в конце А-10 разворачиваются, пикируют на его танк и дают очередь рядом с ним (кукурузник и бочка просто пролетают), и все возвращаются на полосу. Попал игрок в самолёт: тот уходит в штопор, проседает и тянет чёрный дым. Не в бою: полетят, когда зайдёт, запуск ждёт его час, потом сгорает. Без запуска не взлетает никто. Видит и слышит всё это только этот игрок. Одному: кнопка в его карточке. Без аэродрома летает и на ПК с версии 1.23.4 (надписи с 1.23.5), и на телефоне с 28.17, если его целый APK не старше 28.13. Если мод у игрока старый, вместе с запуском ему само уйдёт загруженное выше обновление.</div></div>
+ <div class="m" style="margin-top:6px">Пока вы не запустили, в бою пусто. Выбираете, сколько самолётов, какой каждый (А-10, кукурузник или бочка с пилотом, с версии 1.27.0), куда он летит, какое у него полотно (огонь или флаг Украины) и что на нём написано: они прилетают издалека прямо в бой, который идёт у игрока, пролетают с полотном, а в конце А-10 разворачиваются, пикируют на его танк и дают очередь рядом с ним (кукурузник и бочка просто пролетают) и улетают. Взлётной полосы и стоящих самолётов с ПК 1.31.0 нет. Попал игрок в самолёт: тот уходит в штопор, проседает и тянет чёрный дым. Не в бою: полетят, когда зайдёт, запуск ждёт его час, потом сгорает. Видит и слышит всё это только этот игрок. Одному: кнопка в его карточке. Летает на ПК с версии 1.23.4 (надписи с 1.23.5), и на телефоне с 28.17, если его целый APK не старше 28.13. Если мод у игрока старый, вместе с запуском ему само уйдёт загруженное выше обновление.</div></div>
 <div id="w"><table id="t"></table></div>
 <div id="fl" class="hid"><div id="fb"><div class="line" style="justify-content:space-between;flex-wrap:nowrap"><h2 id="fn"></h2><button id="fx">Закрыть</button></div>
  <div id="fs" class="st"></div><div id="hm" class="seg"></div><div id="pb"><svg id="fm" viewBox="0 0 240 240"></svg>
@@ -1785,6 +1789,11 @@ function mailSay(d,u){if(d.os!=="pc")return u.mail?["✉ на телефоне e
  if(d.code<12309){var p=U.filter(function(x){return x.kind==="file"&&x.os==="pc"&&x.code>=12309})[0];return p&&p.have&&sent(p,u.aid)?["✉ e-mail закроется сам, когда поставится обновление: для этого игрок закроет игру.",""]:["✉ e-mail НЕ закрыт: мод старый, нужен ПК 1.23.9. "+(p&&p.have?"Отправьте ему обновление.":"Загрузите наверху файл обновления и отправьте ему."),"bad"]}
  if(d.mail==="1")return["✉ e-mail закрыт точками.","ok"];if(ML[d.mail])return["✉ e-mail "+ML[d.mail][0]+".",ML[d.mail][1]];
  return["✉ e-mail ещё виден: закроется, "+(far(d)?"когда мод выйдет на связь, сейчас "+shut(d)+".":"жду ответа мода…"),""]}
+/* кнопка и окно статистики в ангаре: что говорит мод с ПК 1.31.0 */
+function uiSay(d){if(d.os!=="pc"||!d.ui||d.ui==="ok")return null;var p=/^part-(.*)$/.exec(d.ui);
+ if(p&&p[1]==="gone")return["📊 В игре мода нет: игра обновилась или вернула свои файлы. Пусть поставит мод заново.","bad"];
+ if(p)return["📊 "+(/sidebar/.test(p[1])?"Кнопка статистики не открывает окно: файл окна не встал":/menu/.test(p[1])?"Кнопки статистики в игре нет: файл не встал":"Часть мода в игре не встала")+". Мод поставит сам, когда игра будет закрыта хотя бы минуту. ("+p[1]+")","bad"];
+ return d.ui==="nodoc"?["📊 Мод не нашёл папку данных игры: окно статистики может не открываться.","bad"]:d.ui==="js"?["📊 Окно статистики сломалось: "+d.uim,"bad"]:d.ui==="new"?["📊 Окно статистики игра ещё не загружала.",""]:null}
 function btn(x,c,f){var b=el("button",x,c);b.onclick=function(){b.disabled=true;note("");f().then(load).catch(function(e){b.disabled=false;err(e)})};return b}
 /* личная ссылка игрока: он запускает самолёты сам и только себе (srv_pult.py) */
 function pult(u,k){var l=location.origin+"/my#"+k,n=$("note"),i=el("input"),b=el("button","Скопировать","g"),r=el("div",null,"line");n.textContent="";n.className="";n.appendChild(el("div","Личная ссылка для "+(u.nick||u.aid)+". По ней он запускает самолёты только себе. Кто получит ссылку, тот и управляет его самолётами, поэтому отправьте её ему лично."));
@@ -1796,7 +1805,7 @@ function draw(){var q=$("q").value.toLowerCase(),t=$("t"),h=el("tr",null,"h");t.
   [["",u.nick||"—","n"],["ID",u.aid],["First seen",ts(u.first)],["Last seen",ts(u.last)],["Installs",u.installs],["Status",u.banned?"BLOCKED"+(u.reason?" ("+u.reason+")":""):"ok"]].forEach(function(x){var d=el("td",x[1],x[2]||"");if(x[0])d.setAttribute("data-l",x[0]);tr.appendChild(d)});
   var dv=el("td"),ac=el("td"),a=el("div",null,"acts"),dev=u.dev||[];
   if(!dev.length)dv.appendChild(el("div",u.installs?"старая, автообновления в ней ещё нет":"","st"));
-  dev.forEach(function(d){dv.appendChild(el("div",OS[d.os]+" "+d.ver,"dev"));var w=plane(d,u);dv.appendChild(el("div",w[0],"st "+w[1]));w=mailSay(d,u);if(w)dv.appendChild(el("div",w[0],"st "+w[1]))});
+  dev.forEach(function(d){dv.appendChild(el("div",OS[d.os]+" "+d.ver,"dev"));var w=plane(d,u);dv.appendChild(el("div",w[0],"st "+w[1]));w=mailSay(d,u);if(w)dv.appendChild(el("div",w[0],"st "+w[1]));w=uiSay(d);if(w)dv.appendChild(el("div",w[0],"st "+w[1]))});
   U.forEach(function(p){dev.filter(function(d){return d.os===p.os}).forEach(function(d){var on=sent(p,u.aid),s=how(p,d,on),nm=OS[p.os]+" "+p.ver;
    dv.appendChild(el("div",nm+": "+s[0],"st "+s[1]));if(d.code>=p.code)return;
    a.appendChild(btn(on?nm+": отправлено ✓":"Отправить "+nm,"wide "+(on?"g":""),function(){return api("/admin/api/upd/send",{id:p.id,aid:u.aid,yes:!on})}))})});
